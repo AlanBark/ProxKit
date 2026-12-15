@@ -31,6 +31,8 @@ const ADJUST_ID = "card-art-adjust";
 /** Zoom limits, in screen pixels per millimetre. */
 const MIN_SCALE = 1;
 const MAX_SCALE = 250;
+/** How fast holding Z zooms: by e^(rate x pixels moved up), about double for every 140px. */
+const HOLD_ZOOM_RATE = 0.005;
 /** Space left around the card when fitting it to the view, in pixels. */
 const FIT_PADDING = 32;
 /** Screen-pixel distances. */
@@ -80,6 +82,19 @@ type Drag =
         moved: boolean;
     };
 
+/** A zoom made by holding Z and moving the pointer up or down. */
+interface ZoomAnchor {
+    /** The point zoomed about, in container pixels: where the pointer was when it started. */
+    x: number;
+    y: number;
+    /** The view it started from. */
+    from: View;
+    /** The view it last set, to tell when the wheel or Fit has moved it since. */
+    last: View;
+    /** The pointer's height at the last move, for which way it is going. */
+    pointerY: number;
+}
+
 const TOOL_KEYS: Record<string, CardArtTool> = {
     v: "select",
     a: "area",
@@ -117,6 +132,10 @@ function zoomAt(view: View, factor: number, sx: number, sy: number): View {
     const cardX = (sx - view.x) / view.scale;
     const cardY = (sy - view.y) / view.scale;
     return { scale, x: sx - cardX * scale, y: sy - cardY * scale };
+}
+
+function sameView(a: View, b: View): boolean {
+    return a.scale === b.scale && a.x === b.x && a.y === b.y;
 }
 
 /** One area's change to the image, ready to draw: where it applies and the filter's matrix. */
@@ -519,6 +538,8 @@ export function CardArtCanvas() {
     // When the last shape was finished, so the rest of the double-click that
     // finished it does not start another.
     const finishedAt = useRef(0);
+    // Set while Z is held. The anchor is placed where the pointer first moves.
+    const zoomHold = useRef<{ anchor: ZoomAnchor | null } | null>(null);
 
     const [size, setSize] = useState<{ width: number; height: number } | null>(null);
     // Null while the card is fitted to the view - it then follows resizes.
@@ -529,6 +550,8 @@ export function CardArtCanvas() {
     const [cursor, setCursor] = useState<Point | null>(null);
     const [vertex, setVertex] = useState<{ shapeId: string; ref: VertexRef } | null>(null);
     const [spaceHeld, setSpaceHeld] = useState(false);
+    // The cursor while Z is held, following which way the pointer is going.
+    const [zoomCursor, setZoomCursor] = useState<"zoom-in" | "zoom-out" | null>(null);
     const [isPanning, setIsPanning] = useState(false);
     const [dimArt, setDimArt] = useState(false);
     const [failedUrl, setFailedUrl] = useState<string | null>(null);
@@ -589,6 +612,32 @@ export function CardArtCanvas() {
         const current = viewRef.current;
         if (!current || !size) return;
         updateView(zoomAt(current, factor, size.width / 2, size.height / 2));
+    };
+
+    const endZoomHold = () => {
+        zoomHold.current = null;
+        setZoomCursor(null);
+    };
+
+    /** While Z is held: zooms in as the pointer goes up and out as it goes down. */
+    const zoomWithPointer = (hold: { anchor: ZoomAnchor | null }, event: { clientX: number; clientY: number }) => {
+        const element = containerRef.current;
+        const current = viewRef.current;
+        if (!element || !current) return;
+        const rect = element.getBoundingClientRect();
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
+        const anchor = hold.anchor;
+        // Starts where the pointer first moves - and again if the wheel or Fit has moved the view since.
+        if (!anchor || !sameView(anchor.last, current)) {
+            hold.anchor = { x, y, from: current, last: current, pointerY: y };
+            return;
+        }
+        if (y !== anchor.pointerY) setZoomCursor(y < anchor.pointerY ? "zoom-in" : "zoom-out");
+        anchor.pointerY = y;
+        // Always from the starting view, so going back to the same height goes back to the same zoom.
+        anchor.last = zoomAt(anchor.from, Math.exp((anchor.y - y) * HOLD_ZOOM_RATE), anchor.x, anchor.y);
+        updateView(anchor.last);
     };
 
     useEffect(() => {
@@ -691,6 +740,8 @@ export function CardArtCanvas() {
 
             if (mod && key.toLowerCase() === "z") {
                 event.preventDefault();
+                // Z already held for zooming, repeating with Ctrl now down - not an undo.
+                if (zoomHold.current) return;
                 if (drawing && draftPoints.length > 0) {
                     setDraft({ tool, points: draftPoints.slice(0, -1) });
                 } else if (event.shiftKey) {
@@ -711,6 +762,15 @@ export function CardArtCanvas() {
                 if (!onCanvas) return;
                 event.preventDefault();
                 setSpaceHeld(true);
+                return;
+            }
+            if (key.toLowerCase() === "z") {
+                // Held, not pressed: the pointer's height then sets the zoom.
+                // Not in the middle of dragging something, which it would leave stranded.
+                if (!zoomHold.current && !dragRef.current) {
+                    zoomHold.current = { anchor: null };
+                    setZoomCursor("zoom-in");
+                }
                 return;
             }
             if (key === "Escape") {
@@ -756,9 +816,13 @@ export function CardArtCanvas() {
         };
         const onKeyUp = (event: KeyboardEvent) => {
             if (event.key === " ") setSpaceHeld(false);
+            else if (event.key === "z" || event.key === "Z") endZoomHold();
         };
-        // Releasing space in another window would otherwise leave panning on.
-        const onBlur = () => setSpaceHeld(false);
+        // Releasing space or Z in another window would otherwise leave them held.
+        const onBlur = () => {
+            setSpaceHeld(false);
+            endZoomHold();
+        };
 
         window.addEventListener("keydown", onKeyDown);
         window.addEventListener("keyup", onKeyUp);
@@ -776,6 +840,8 @@ export function CardArtCanvas() {
 
     const handlePointerDown = (event: ReactPointerEvent<SVGSVGElement>) => {
         svgRef.current?.focus({ preventScroll: true });
+        // With Z held the pointer is zooming; a click places and picks nothing.
+        if (zoomHold.current) return;
         const point = toCard(event);
         const current = viewRef.current;
         if (!point || !current) return;
@@ -857,9 +923,12 @@ export function CardArtCanvas() {
     };
 
     const handlePointerMove = (event: ReactPointerEvent<SVGSVGElement>) => {
+        const hold = zoomHold.current;
+        if (hold) zoomWithPointer(hold, event);
         const point = toCard(event);
         if (!point) return;
         if (drawing) setCursor(point);
+        if (hold) return;
 
         const drag = dragRef.current;
         if (!drag || drag.pointerId !== event.pointerId) return;
@@ -906,6 +975,7 @@ export function CardArtCanvas() {
     };
 
     const handleDoubleClick = (event: ReactMouseEvent<SVGSVGElement>) => {
+        if (zoomHold.current) return;
         const point = toCard(event);
         const current = viewRef.current;
         if (!point || !current) return;
@@ -936,13 +1006,13 @@ export function CardArtCanvas() {
         setVertex({ shapeId: targetId, ref });
     };
 
-    const cursorStyle = isPanning
+    const cursorStyle = zoomCursor ?? (isPanning
         ? "grabbing"
         : tool === "pan" || spaceHeld
           ? "grab"
           : drawing
             ? "crosshair"
-            : "default";
+            : "default");
 
     const visibleShapes = shapes.filter((shape) => !shape.hidden);
     // Lines over areas: they are thin, and a line under an area could not be clicked.
@@ -1082,10 +1152,10 @@ export function CardArtCanvas() {
                 <IconButton name="Redo" keys="Ctrl+Shift+Z" isDisabled={!canRedo} onPress={redo}>
                     <Redo2 className="w-4 h-4" />
                 </IconButton>
-                <IconButton name="Zoom out" keys="-" onPress={() => zoomBy(0.8)}>
+                <IconButton name="Zoom out" keys="- or hold Z ↓" onPress={() => zoomBy(0.8)}>
                     <ZoomOut className="w-4 h-4" />
                 </IconButton>
-                <IconButton name="Zoom in" keys="+" onPress={() => zoomBy(1.25)}>
+                <IconButton name="Zoom in" keys="+ or hold Z ↑" onPress={() => zoomBy(1.25)}>
                     <ZoomIn className="w-4 h-4" />
                 </IconButton>
                 <IconButton name="Fit" keys="F" onPress={() => setView(null)}>

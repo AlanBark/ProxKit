@@ -23,11 +23,17 @@ class FixedSizeObserver {
 
 const store = () => useCardArtStore.getState();
 
+/** Where the canvas draws the card: its top-left corner on screen, and pixels per mm. */
+function viewOf(svg: SVGSVGElement) {
+    const transform = svg.querySelector("g")!.getAttribute("transform")!;
+    const [x, y, scale] = transform.match(/-?[\d.]+(?:e-?\d+)?/g)!.map(Number);
+    return { x, y, scale };
+}
+
 function setup() {
     const view = render(<CardArtCanvas />);
     const svg = view.container.querySelector("svg")!;
-    const transform = svg.querySelector("g")!.getAttribute("transform")!;
-    const [x, y, scale] = transform.match(/-?[\d.]+/g)!.map(Number);
+    const { x, y, scale } = viewOf(svg);
     // happy-dom lays nothing out, so the container sits at 0,0.
     const at = (cardX: number, cardY: number) => ({ clientX: x + cardX * scale, clientY: y + cardY * scale });
     const click = (cardX: number, cardY: number, options: { shiftKey?: boolean } = {}) => {
@@ -315,6 +321,61 @@ describe("CardArtCanvas", () => {
         expect(store().tool).toBe("hole");
         act(() => store().select(null));
         expect(store().tool).toBe("select");
+    });
+
+    it("zooms while Z is held, in as the pointer goes up and out as it goes down", () => {
+        const { svg, at, click } = setup();
+        const start = viewOf(svg);
+        const from = at(30, 40);
+        const moveTo = (dy: number) => {
+            fireEvent.pointerMove(svg, { clientX: from.clientX, clientY: from.clientY + dy, pointerId: 1 });
+        };
+
+        fireEvent.keyDown(svg, { key: "z" });
+        expect(svg.style.cursor).toBe("zoom-in");
+        moveTo(0);
+        moveTo(-100);
+        const zoomed = viewOf(svg);
+        expect(zoomed.scale).toBeCloseTo(start.scale * Math.exp(0.5));
+        // About where it started: the same spot on the card is still under that point.
+        expect(zoomed.x + 30 * zoomed.scale).toBeCloseTo(from.clientX);
+        expect(zoomed.y + 40 * zoomed.scale).toBeCloseTo(from.clientY);
+
+        moveTo(60);
+        expect(viewOf(svg).scale).toBeLessThan(start.scale);
+        expect(svg.style.cursor).toBe("zoom-out");
+        // Back at the starting height, back to the starting zoom.
+        moveTo(0);
+        expect(viewOf(svg).scale).toBeCloseTo(start.scale);
+
+        // Fit while zooming: the next move starts again from there rather than jumping back.
+        moveTo(-100);
+        fireEvent.keyDown(svg, { key: "f" });
+        moveTo(-100);
+        expect(viewOf(svg).scale).toBeCloseTo(start.scale);
+        moveTo(-200);
+        expect(viewOf(svg).scale).toBeCloseTo(start.scale * Math.exp(0.5));
+
+        // Clicks while it is held place nothing.
+        useTool("area");
+        click(10, 10);
+        click(30, 10);
+        click(30, 20);
+        fireEvent.keyDown(svg, { key: "Enter" });
+        expect(store().shapes).toHaveLength(0);
+
+        fireEvent.keyUp(svg, { key: "z" });
+        expect(svg.style.cursor).toBe("crosshair");
+        const released = viewOf(svg);
+        moveTo(-300);
+        expect(viewOf(svg)).toEqual(released);
+
+        // Letting go of Z in another window ends it too.
+        fireEvent.keyDown(svg, { key: "z" });
+        fireEvent(window, new Event("blur"));
+        moveTo(0);
+        moveTo(-100);
+        expect(viewOf(svg)).toEqual(released);
     });
 });
 
