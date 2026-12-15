@@ -3,7 +3,7 @@ mod utils;
 
 use commands::{
   delete_file, generate_cardlist, library_fetch, library_find, list_files, path_exists,
-  read_text_file, rename_file, save_text_file, thumbnail_find, thumbnail_save,
+  read_text_file, rename_file, save_base64_file, save_text_file, thumbnail_find, thumbnail_save,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -30,6 +30,7 @@ pub fn run() {
       thumbnail_find,
       thumbnail_save,
       save_text_file,
+      save_base64_file,
       read_text_file,
       path_exists,
       list_files,

@@ -1,0 +1,284 @@
+// @vitest-environment happy-dom
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { CardArtCanvas } from "./CardArtCanvas";
+import { useCardArtStore, type CardArtTool } from "../../stores/cardArtStore";
+import type { AreaShape } from "../../utils/cardArt/types";
+
+/** Reports a fixed size at once, as the real observer would on first layout. */
+class FixedSizeObserver {
+    private callback: ResizeObserverCallback;
+    constructor(callback: ResizeObserverCallback) {
+        this.callback = callback;
+    }
+    observe() {
+        this.callback(
+            [{ contentRect: { width: 800, height: 1000 } } as ResizeObserverEntry],
+            this as unknown as ResizeObserver
+        );
+    }
+    unobserve() {}
+    disconnect() {}
+}
+
+const store = () => useCardArtStore.getState();
+
+function setup() {
+    const view = render(<CardArtCanvas />);
+    const svg = view.container.querySelector("svg")!;
+    const transform = svg.querySelector("g")!.getAttribute("transform")!;
+    const [x, y, scale] = transform.match(/-?[\d.]+/g)!.map(Number);
+    // happy-dom lays nothing out, so the container sits at 0,0.
+    const at = (cardX: number, cardY: number) => ({ clientX: x + cardX * scale, clientY: y + cardY * scale });
+    const click = (cardX: number, cardY: number, options: { shiftKey?: boolean } = {}) => {
+        fireEvent.pointerDown(svg, { ...at(cardX, cardY), button: 0, pointerId: 1, ...options });
+        fireEvent.pointerUp(svg, { ...at(cardX, cardY), button: 0, pointerId: 1, ...options });
+    };
+    return { view, svg, at, click };
+}
+
+function useTool(tool: CardArtTool) {
+    act(() => store().setTool(tool));
+}
+
+/** Lets the double-click guard after finishing a shape run out. */
+function afterFinishing() {
+    const now = performance.now();
+    while (performance.now() - now < 400) { /* wait */ }
+}
+
+describe("CardArtCanvas", () => {
+    beforeEach(() => {
+        globalThis.ResizeObserver = FixedSizeObserver as unknown as typeof ResizeObserver;
+        store().reset();
+    });
+    afterEach(cleanup);
+
+    it("traces an area by clicking round it and closing on the first point", () => {
+        const { svg, click } = setup();
+        useTool("area");
+        click(10, 10);
+        click(30, 10);
+        click(30, 20);
+        click(10.1, 10.1);
+
+        const [area] = store().shapes;
+        expect(area).toMatchObject({ kind: "area", name: "Area 1", outline: true });
+        expect(area.kind === "area" && area.rings).toEqual([[
+            { x: 10, y: 10 }, { x: 30, y: 10 }, { x: 30, y: 20 },
+        ]]);
+        expect(store().selectedId).toBe(area.id);
+        expect(svg.querySelector(`[data-shape="${area.id}"]`)).not.toBeNull();
+    });
+
+    it("traces a line and finishes it with Enter", () => {
+        const { svg, click } = setup();
+        useTool("line");
+        click(5, 5);
+        click(20, 5);
+        click(20, 15);
+        fireEvent.keyDown(svg, { key: "Backspace" });
+        fireEvent.keyDown(svg, { key: "Enter" });
+
+        expect(store().shapes).toHaveLength(1);
+        expect(store().shapes[0]).toMatchObject({
+            kind: "line",
+            closed: false,
+            points: [{ x: 5, y: 5 }, { x: 20, y: 5 }],
+        });
+    });
+
+    it("drags a point as one undoable step, and deletes with the keyboard", () => {
+        const { svg, at, click } = setup();
+        useTool("area");
+        click(10, 10);
+        click(30, 10);
+        click(30, 20);
+        fireEvent.keyDown(svg, { key: "Enter" });
+        useTool("select");
+
+        const handle = svg.querySelector('[data-vertex="0:1"]')!;
+        expect(handle).not.toBeNull();
+        fireEvent.pointerDown(handle, { ...at(30, 10), button: 0, pointerId: 2 });
+        fireEvent.pointerMove(svg, { ...at(35, 12), pointerId: 2 });
+        fireEvent.pointerMove(svg, { ...at(40, 12), pointerId: 2 });
+        fireEvent.pointerUp(svg, { ...at(40, 12), pointerId: 2 });
+
+        const moved = store().shapes[0];
+        expect(moved.kind === "area" && moved.rings[0][1]).toEqual({ x: 40, y: 12 });
+        expect(store().past).toHaveLength(2);
+
+        fireEvent.keyDown(svg, { key: "z", ctrlKey: true });
+        const undone = store().shapes[0];
+        expect(undone.kind === "area" && undone.rings[0][1]).toEqual({ x: 30, y: 10 });
+
+        // The point is still selected from the drag; Delete takes the shape
+        // with it, since a triangle cannot lose a point.
+        fireEvent.keyDown(svg, { key: "Delete" });
+        expect(store().shapes).toHaveLength(0);
+    });
+
+    it("cuts a hole in the selected area", () => {
+        const { svg, click } = setup();
+        useTool("area");
+        click(10, 10);
+        click(50, 10);
+        click(50, 50);
+        click(10, 50);
+        fireEvent.keyDown(svg, { key: "Enter" });
+        afterFinishing();
+
+        useTool("hole");
+        click(20, 20);
+        click(30, 20);
+        click(30, 30);
+        fireEvent.keyDown(svg, { key: "Enter" });
+
+        const area = store().shapes[0];
+        expect(area.kind === "area" && area.rings).toHaveLength(2);
+        expect(store().tool).toBe("select");
+    });
+
+    it("selects a shape by clicking it and clears the selection on empty card", () => {
+        const { svg, click } = setup();
+        useTool("area");
+        click(10, 10);
+        click(30, 10);
+        click(30, 20);
+        fireEvent.keyDown(svg, { key: "Enter" });
+        useTool("select");
+        act(() => store().select(null));
+
+        const id = store().shapes[0].id;
+        const body = svg.querySelector(`[data-shape="${id}"]`)!;
+        fireEvent.pointerDown(body, { clientX: 0, clientY: 0, button: 0, pointerId: 3 });
+        fireEvent.pointerUp(svg, { clientX: 0, clientY: 0, button: 0, pointerId: 3 });
+        expect(store().selectedId).toBe(id);
+        // A click without movement is a selection, not a move.
+        expect(store().past).toHaveLength(1);
+
+        click(50, 80);
+        expect(store().selectedId).toBeNull();
+    });
+
+    it("places curve points after C, and a single corner with Shift held", () => {
+        const { svg, click } = setup();
+        useTool("area");
+        fireEvent.keyDown(svg, { key: "c" });
+        expect(screen.getByRole("radio", { name: "Curve" }).getAttribute("aria-checked")).toBe("true");
+
+        click(10, 10);
+        click(30, 10);
+        click(30, 20, { shiftKey: true });
+        click(10, 20);
+        fireEvent.keyDown(svg, { key: "Enter" });
+
+        const area = store().shapes[0];
+        expect(area.kind === "area" && area.rings[0].map((v) => !!v.smooth)).toEqual([true, true, false, true]);
+    });
+
+    it("switches a point between corner and curve by double-clicking it, or with C", () => {
+        const { svg, at, click } = setup();
+        useTool("area");
+        click(10, 10);
+        click(30, 10);
+        click(30, 20);
+        fireEvent.keyDown(svg, { key: "Enter" });
+        useTool("select");
+
+        const handle = () => svg.querySelector('[data-vertex="0:1"]')!;
+        expect(handle().tagName.toLowerCase()).toBe("rect");
+        fireEvent.doubleClick(handle(), at(30, 10));
+        const curved = store().shapes[0];
+        expect(curved.kind === "area" && curved.rings[0][1]).toEqual({ x: 30, y: 10, smooth: true });
+        // Curve points are drawn round, corners square.
+        expect(handle().tagName.toLowerCase()).toBe("circle");
+
+        // The double-click left the point selected; C switches it back.
+        fireEvent.keyDown(svg, { key: "c" });
+        const cornered = store().shapes[0];
+        expect(cornered.kind === "area" && cornered.rings[0][1]).toEqual({ x: 30, y: 10 });
+    });
+
+    it("previews an area's changes to the card image", () => {
+        const lightened: AreaShape = {
+            id: "lightened",
+            kind: "area",
+            name: "Area 1",
+            rings: [[{ x: 10, y: 10 }, { x: 30, y: 10 }, { x: 30, y: 20 }]],
+            fill: { type: "none", params: {} },
+            outline: false,
+            adjust: { lightness: 40 },
+        };
+        act(() => {
+            store().setImage({ kind: "blob", url: "blob:card" });
+            store().commit(() => [lightened]);
+        });
+        const { svg } = setup();
+
+        const matrix = svg.querySelector("feColorMatrix");
+        expect(matrix?.getAttribute("values")).toBe("0.6 0 0 0 0.4 0 0.6 0 0 0.4 0 0 0.6 0 0.4 0 0 0 1 0");
+        // Once faint over the bleed, once at full strength on the card.
+        expect(svg.querySelectorAll('image[filter*="lightened"]')).toHaveLength(2);
+
+        act(() => store().commit((list) => list.map((shape) => ({ ...shape, hidden: true }))));
+        expect(svg.querySelector("feColorMatrix")).toBeNull();
+    });
+
+    it("leaves a point alone when it is only clicked, and drags it by how far the pointer moves", () => {
+        const { svg, at, click } = setup();
+        useTool("area");
+        click(10, 10);
+        click(30, 10);
+        click(30, 20);
+        fireEvent.keyDown(svg, { key: "Enter" });
+        useTool("select");
+
+        const handle = svg.querySelector('[data-vertex="0:1"]')!;
+        const offCentre = (x: number, y: number, pointerId: number) => ({
+            clientX: at(x, y).clientX + 2,
+            clientY: at(x, y).clientY + 1,
+            button: 0,
+            pointerId,
+        });
+        const point = () => {
+            const area = store().shapes[0];
+            return area.kind === "area" ? area.rings[0][1] : null;
+        };
+
+        // Pressed off-centre, with a pixel of jitter: no change, no undo step.
+        fireEvent.pointerDown(handle, offCentre(30, 10, 4));
+        fireEvent.pointerMove(svg, { ...offCentre(30, 10, 4), clientX: offCentre(30, 10, 4).clientX + 1 });
+        fireEvent.pointerUp(svg, offCentre(30, 10, 4));
+        expect(point()).toEqual({ x: 30, y: 10 });
+        expect(store().past).toHaveLength(1);
+
+        // Dragged: it keeps its place under the pointer rather than jumping to it.
+        fireEvent.pointerDown(handle, offCentre(30, 10, 5));
+        fireEvent.pointerMove(svg, offCentre(35, 10, 5));
+        fireEvent.pointerUp(svg, offCentre(35, 10, 5));
+        expect(point()).toEqual({ x: 35, y: 10 });
+    });
+
+    it("offers straight or curve only while drawing", () => {
+        const { svg } = setup();
+        const picker = () => screen.queryByRole("radiogroup", { name: "Points" });
+        const checked = (name: string) => screen.getByRole("radio", { name }).getAttribute("aria-checked");
+
+        expect(picker()).toBeNull();
+
+        useTool("line");
+        expect(picker()).not.toBeNull();
+        expect(checked("Straight")).toBe("true");
+        fireEvent.click(screen.getByRole("radio", { name: "Curve" }));
+        expect(checked("Curve")).toBe("true");
+
+        // Gone with the drawing tool, and C has nothing to switch.
+        useTool("pan");
+        expect(picker()).toBeNull();
+        fireEvent.keyDown(svg, { key: "c" });
+        useTool("area");
+        expect(checked("Curve")).toBe("true");
+    });
+});
+

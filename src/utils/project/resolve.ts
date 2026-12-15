@@ -18,7 +18,7 @@ export interface ResolvedProject {
  * file has moved or been deleted, anything with a Drive id can be pulled back
  * into the library - which is the whole reason the id is stored.
  */
-async function resolveRef(
+export async function resolveImageRef(
     ref: ProjectImageRef | null,
     libraryFolder: string | null
 ): Promise<ImageSource | null> {
@@ -57,8 +57,8 @@ export async function resolveProject(
     const resolved = await Promise.all(
         entries.map(async ([id, saved]) => {
             const [front, back] = await Promise.all([
-                resolveRef(saved.front, libraryFolder),
-                resolveRef(saved.back, libraryFolder),
+                resolveImageRef(saved.front, libraryFolder),
+                resolveImageRef(saved.back, libraryFolder),
             ]);
             return { id, saved, front, back };
         })
@@ -83,7 +83,7 @@ export async function resolveProject(
         });
     }
 
-    const defaultCardBack = await resolveRef(file.defaultCardBack, libraryFolder);
+    const defaultCardBack = await resolveImageRef(file.defaultCardBack, libraryFolder);
 
     return {
         cardMap,

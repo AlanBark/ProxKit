@@ -243,6 +243,23 @@ pub fn save_text_file(path: String, contents: String) -> Result<(), String> {
     std::fs::write(&path, contents).map_err(|e| format!("Could not write {}: {}", path, e))
 }
 
+/// Writes a file the frontend encoded as base64 to a path the user chose in a
+/// save dialog.
+///
+/// Used for card art's adjusted image, which is rendered on a canvas in the
+/// frontend. Base64 for the same reason as thumbnail_save: a byte array would
+/// cross IPC as JSON numbers, several times larger.
+#[tauri::command]
+pub fn save_base64_file(path: String, data: String) -> Result<(), String> {
+    let target = Path::new(&path);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create {}: {}", parent.display(), e))?;
+    }
+    let bytes = decode_base64_image(&data)?;
+    write_atomically(target, &bytes)
+}
+
 /// Reads a text file the user chose in an open dialog.
 ///
 /// The counterpart to save_text_file, used for project files.
@@ -401,6 +418,23 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["Island (ABC123).jpg"]);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saves_a_data_url_as_the_bytes_it_encodes_creating_the_folder() {
+        let dir = std::env::temp_dir().join("proxkit_base64_save_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("nested").join("Card.png");
+
+        // "PNG" with the data URL prefix a canvas produces.
+        save_base64_file(
+            target.to_string_lossy().into_owned(),
+            "data:image/png;base64,UE5H".to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"PNG");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

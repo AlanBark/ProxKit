@@ -1,0 +1,1084 @@
+import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
+import { Button, Tooltip } from "@heroui/react";
+import {
+    Activity, Contrast, Hand, Maximize, MousePointer2, PenLine, Pentagon, Redo2, Spline, Undo2, ZoomIn,
+    ZoomOut,
+} from "lucide-react";
+import { useCardArtStore, type CardArtTool } from "../../stores/cardArtStore";
+import { CARD_DIMENSIONS } from "../../types/card";
+import { MTG_CORNER_RADIUS } from "../../utils/pdf/dxfGenerator";
+import { toDisplayUrl } from "../../utils/imageSource";
+import {
+    addHole, curveCount, curvePath, distance, insertVertex, isClosed, isValidVertex, moveVertex,
+    nearestSegment, removeVertex, roundPoint, setVertexSmooth, shapePaths, shapeRings, translateShape,
+    withSmooth,
+} from "../../utils/cardArt/geometry";
+import { areaFillPaths } from "../../utils/cardArt/patterns";
+import { adjustmentMatrix, changesImage, matrixValues } from "../../utils/cardArt/adjust";
+import { adjustingAreas } from "../../utils/cardArt/renderImage";
+import { createArea, createLine } from "../../utils/cardArt/shapes";
+import {
+    MIN_AREA_POINTS, MIN_LINE_POINTS, type Point, type Shape, type Vertex, type VertexRef,
+} from "../../utils/cardArt/types";
+
+const CARD_WIDTH = CARD_DIMENSIONS.width;
+const CARD_HEIGHT = CARD_DIMENSIONS.height;
+const CLIP_ID = "card-art-card-clip";
+/** Prefix for each adjusting area's clip path and filter. */
+const ADJUST_ID = "card-art-adjust";
+
+/** Zoom limits, in screen pixels per millimetre. */
+const MIN_SCALE = 1;
+const MAX_SCALE = 250;
+/** Space left around the card when fitting it to the view, in pixels. */
+const FIT_PADDING = 32;
+/** Screen-pixel distances. */
+const HANDLE_RADIUS = 5;
+const CLOSE_RADIUS = 8;
+const INSERT_RADIUS = 10;
+const DRAG_THRESHOLD = 3;
+/**
+ * Width shapes are previewed at, in mm. Roughly a fine pen, so spacing that
+ * looks dark here comes out dark on the card.
+ */
+const PEN_PREVIEW_MM = 0.3;
+
+const AREA_COLOUR = "#22d3ee";
+const LINE_COLOUR = "#f472b6";
+const DRAFT_COLOUR = "#facc15";
+const HANDLE_STROKE = "#0ea5e9";
+
+interface View {
+    /** Screen pixels per millimetre. */
+    scale: number;
+    /** Screen position of the card's top-left corner. */
+    x: number;
+    y: number;
+}
+
+type Drag =
+    | { kind: "pan"; pointerId: number; startX: number; startY: number; view: View }
+    | {
+        kind: "vertex";
+        pointerId: number;
+        shapeId: string;
+        ref: VertexRef;
+        /** From the pointer to the point, so grabbing a handle off-centre does not make it jump. */
+        offset: Point;
+        startX: number;
+        startY: number;
+        moved: boolean;
+    }
+    | {
+        kind: "move";
+        pointerId: number;
+        shape: Shape;
+        startPoint: Point;
+        startX: number;
+        startY: number;
+        moved: boolean;
+    };
+
+const TOOL_KEYS: Record<string, CardArtTool> = {
+    v: "select",
+    a: "area",
+    l: "line",
+    h: "pan",
+};
+
+function clamp(value: number, min: number, max: number): number {
+    return Math.min(max, Math.max(min, value));
+}
+
+function pathData(points: Point[], closed: boolean): string {
+    if (points.length === 0) return "";
+    const [first, ...rest] = points;
+    return `M${first.x} ${first.y}${rest.map((p) => `L${p.x} ${p.y}`).join("")}${closed ? "Z" : ""}`;
+}
+
+/** Fits the card and its bleed into a box of this size, centred. */
+function fitView(width: number, height: number, bleed: number): View {
+    const scale = clamp(
+        Math.min(
+            (width - 2 * FIT_PADDING) / (CARD_WIDTH + 2 * bleed),
+            (height - 2 * FIT_PADDING) / (CARD_HEIGHT + 2 * bleed)
+        ),
+        MIN_SCALE,
+        MAX_SCALE
+    );
+    return { scale, x: (width - CARD_WIDTH * scale) / 2, y: (height - CARD_HEIGHT * scale) / 2 };
+}
+
+/** Zooms by `factor` keeping the screen point (sx, sy) fixed over the same spot on the card. */
+function zoomAt(view: View, factor: number, sx: number, sy: number): View {
+    const scale = clamp(view.scale * factor, MIN_SCALE, MAX_SCALE);
+    const cardX = (sx - view.x) / view.scale;
+    const cardY = (sy - view.y) / view.scale;
+    return { scale, x: sx - cardX * scale, y: sy - cardY * scale };
+}
+
+/** One area's change to the image, ready to draw: where it applies and the filter's matrix. */
+interface AdjustedLayer {
+    id: string;
+    /** The area's path, holes included, in card mm. */
+    d: string;
+    values: string;
+    /** The area's bounding box - all the filter has to cover. */
+    box: { x: number; y: number; width: number; height: number };
+}
+
+function adjustedLayers(shapes: Shape[]): AdjustedLayer[] {
+    return adjustingAreas(shapes).map((area) => {
+        const rings = shapePaths(area);
+        const xs = rings.flatMap((ring) => ring.map((p) => p.x));
+        const ys = rings.flatMap((ring) => ring.map((p) => p.y));
+        const x = Math.min(...xs);
+        const y = Math.min(...ys);
+        return {
+            id: area.id,
+            d: rings.map((ring) => pathData(ring, true)).join(""),
+            values: matrixValues(adjustmentMatrix(area.adjust)),
+            box: { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y },
+        };
+    });
+}
+
+/** Elements whose keys belong to them, not to the canvas. */
+const OWNS_KEYS = "input, textarea, select, [contenteditable='true'], [role='dialog'], [role='listbox'], [role='menu']";
+
+/**
+ * One shape as it will be drawn: fill and outline at pen width, plus a faint
+ * tint (areas) or a wide invisible stroke (lines) to click on.
+ */
+const ShapeView = memo(function ShapeView({ shape, selected }: { shape: Shape; selected: boolean }) {
+    const paths = useMemo(() => shapePaths(shape), [shape]);
+    const fill = useMemo(() => (shape.kind === "area" ? areaFillPaths(shape) : []), [shape]);
+
+    if (shape.kind === "area") {
+        const boundary = paths.map((ring) => pathData(ring, true)).join("");
+        // An area that changes the image is left untinted, so what shows
+        // through is what will print. It is still there to click on.
+        const tint = changesImage(shape.adjust) ? 0 : selected ? 0.2 : 0.08;
+        return (
+            <g>
+                <path
+                    d={boundary}
+                    fill={AREA_COLOUR}
+                    fillOpacity={tint}
+                    fillRule="evenodd"
+                    data-shape={shape.id}
+                />
+                {fill.length > 0 && (
+                    <path
+                        d={fill.map((segment) => pathData(segment, false)).join("")}
+                        fill="none"
+                        stroke={AREA_COLOUR}
+                        strokeWidth={PEN_PREVIEW_MM}
+                        strokeLinecap="round"
+                        pointerEvents="none"
+                    />
+                )}
+                {shape.outline ? (
+                    <path
+                        d={boundary}
+                        fill="none"
+                        stroke={AREA_COLOUR}
+                        strokeWidth={PEN_PREVIEW_MM}
+                        strokeLinejoin="round"
+                        pointerEvents="none"
+                    />
+                ) : (
+                    // Not drawn by the pen, but the area still needs an edge on screen.
+                    <path
+                        d={boundary}
+                        fill="none"
+                        stroke={AREA_COLOUR}
+                        strokeOpacity={0.7}
+                        strokeWidth={1}
+                        strokeDasharray="4 3"
+                        vectorEffect="non-scaling-stroke"
+                        pointerEvents="none"
+                    />
+                )}
+            </g>
+        );
+    }
+
+    const d = pathData(paths[0] ?? [], shape.closed);
+    return (
+        <g>
+            {selected && (
+                <path
+                    d={d}
+                    fill="none"
+                    stroke={LINE_COLOUR}
+                    strokeOpacity={0.35}
+                    strokeWidth={7}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    vectorEffect="non-scaling-stroke"
+                    pointerEvents="none"
+                />
+            )}
+            <path
+                d={d}
+                fill="none"
+                stroke={LINE_COLOUR}
+                strokeWidth={PEN_PREVIEW_MM}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                pointerEvents="none"
+            />
+            <path
+                d={d}
+                fill="none"
+                stroke="transparent"
+                strokeWidth={12}
+                vectorEffect="non-scaling-stroke"
+                pointerEvents="stroke"
+                data-shape={shape.id}
+            />
+        </g>
+    );
+});
+
+/** A point drawn by its kind: a circle for a curve point, a square for a corner. */
+function VertexMark({ point, radius, fill, stroke, strokeWidth, strokeOpacity, vertexKey }: {
+    point: Vertex;
+    radius: number;
+    fill: string;
+    stroke: string;
+    strokeWidth: number;
+    strokeOpacity?: number;
+    /** Makes the mark a handle: "ring:index", read back when it is pressed. */
+    vertexKey?: string;
+}) {
+    const common = {
+        fill,
+        stroke,
+        strokeWidth,
+        strokeOpacity,
+        vectorEffect: "non-scaling-stroke" as const,
+        "data-vertex": vertexKey,
+        style: vertexKey ? { cursor: "move" } : undefined,
+    };
+    if (point.smooth) return <circle cx={point.x} cy={point.y} r={radius} {...common} />;
+    // A square reads as larger than a circle of the same width.
+    const half = radius * 0.85;
+    return <rect x={point.x - half} y={point.y - half} width={2 * half} height={2 * half} {...common} />;
+}
+
+/** Draggable points of the selected shape, a constant size on screen. */
+function Handles({ shape, scale, activeVertex }: {
+    shape: Shape;
+    scale: number;
+    activeVertex: VertexRef | null;
+}) {
+    const rings = shapeRings(shape);
+    const closed = isClosed(shape);
+    const radius = HANDLE_RADIUS / scale;
+    const hasCurves = curveCount(shape).curves > 0;
+
+    return (
+        <g>
+            {/* Curves bend away from the straight line between points; show it,
+                so it is clear what the points are pulling on. */}
+            {hasCurves && rings.map((ring, r) => (
+                <path
+                    key={`guide-${r}`}
+                    d={pathData(ring, closed)}
+                    fill="none"
+                    stroke="#ffffff"
+                    strokeOpacity={0.5}
+                    strokeWidth={1}
+                    strokeDasharray="3 3"
+                    vectorEffect="non-scaling-stroke"
+                    pointerEvents="none"
+                />
+            ))}
+            {rings.map((ring, r) => ring.map((point, i) => (
+                <VertexMark
+                    key={`${r}:${i}`}
+                    point={point}
+                    radius={radius}
+                    fill={activeVertex?.ring === r && activeVertex.index === i ? DRAFT_COLOUR : "#ffffff"}
+                    stroke={HANDLE_STROKE}
+                    strokeWidth={1.5}
+                    vertexKey={`${r}:${i}`}
+                />
+            )))}
+        </g>
+    );
+}
+
+/** The shape being traced, with a rubber band to the pointer. */
+function DraftView({ points, cursor, closes, canClose, scale }: {
+    points: Vertex[];
+    cursor: Point | null;
+    closes: boolean;
+    canClose: boolean;
+    scale: number;
+}) {
+    if (points.length === 0) return null;
+    const radius = 3 / scale;
+    // Drawn as it will be: the last point placed bends the rubber band if it
+    // is a curve point.
+    const path = curvePath(cursor ? [...points, cursor] : points, false);
+
+    return (
+        <g pointerEvents="none">
+            {closes && cursor && points.length >= 2 && (
+                <path
+                    d={pathData([cursor, points[0]], false)}
+                    fill="none"
+                    stroke={DRAFT_COLOUR}
+                    strokeOpacity={0.5}
+                    strokeWidth={1.5}
+                    strokeDasharray="4 4"
+                    vectorEffect="non-scaling-stroke"
+                />
+            )}
+            <path
+                d={pathData(path, false)}
+                fill="none"
+                stroke={DRAFT_COLOUR}
+                strokeWidth={1.5}
+                vectorEffect="non-scaling-stroke"
+            />
+            {points.map((point, i) => (
+                <VertexMark
+                    key={i}
+                    point={point}
+                    radius={i === 0 && canClose ? radius * 2 : radius}
+                    fill={i === 0 ? DRAFT_COLOUR : "#ffffff"}
+                    stroke="#000000"
+                    strokeOpacity={0.6}
+                    strokeWidth={1}
+                />
+            ))}
+        </g>
+    );
+}
+
+/** A tooltip's content: the control's name, then its key. */
+function Tip({ name, keys }: { name: string; keys?: string }) {
+    return (
+        <span className="flex items-center gap-2">
+            {name}
+            {keys && <span className="opacity-60">{keys}</span>}
+        </span>
+    );
+}
+
+function ToolButton({ name, keys, isActive, onPress, children }: {
+    name: string;
+    keys: string;
+    isActive: boolean;
+    onPress: () => void;
+    children: ReactNode;
+}) {
+    return (
+        <Tooltip content={<Tip name={name} keys={keys} />} placement="bottom" delay={400}>
+            <Button
+                isIconOnly
+                size="sm"
+                radius="sm"
+                variant={isActive ? "solid" : "flat"}
+                color={isActive ? "primary" : "default"}
+                aria-label={name}
+                aria-pressed={isActive}
+                onPress={onPress}
+            >
+                {children}
+            </Button>
+        </Tooltip>
+    );
+}
+
+function IconButton({ name, keys, isDisabled, isActive, onPress, children }: {
+    name: string;
+    keys?: string;
+    isDisabled?: boolean;
+    isActive?: boolean;
+    onPress: () => void;
+    children: ReactNode;
+}) {
+    return (
+        <Tooltip content={<Tip name={name} keys={keys} />} placement="bottom" delay={400}>
+            <Button
+                isIconOnly
+                size="sm"
+                radius="sm"
+                variant={isActive ? "solid" : "flat"}
+                aria-label={name}
+                aria-pressed={isActive}
+                isDisabled={isDisabled}
+                onPress={onPress}
+            >
+                {children}
+            </Button>
+        </Tooltip>
+    );
+}
+
+/**
+ * Whether the tool in use places corners or curve points. Only there while
+ * drawing, under the tools, so it reads as the drawing tool's own setting
+ * rather than a second tool.
+ */
+function PointKindPicker({ curve, onChange }: { curve: boolean; onChange: (curve: boolean) => void }) {
+    const option = (value: boolean, name: string, icon: ReactNode) => (
+        <Tooltip content={<Tip name={name} keys="C" />} placement="bottom" delay={400}>
+            <Button
+                size="sm"
+                radius="sm"
+                variant={curve === value ? "solid" : "light"}
+                role="radio"
+                aria-checked={curve === value}
+                startContent={icon}
+                onPress={() => onChange(value)}
+            >
+                {name}
+            </Button>
+        </Tooltip>
+    );
+
+    return (
+        <div
+            role="radiogroup"
+            aria-label="Points"
+            className="flex items-center gap-1 p-1 rounded-lg bg-(--bg-surface) border border-(--border) backdrop-blur-md"
+        >
+            {option(false, "Straight", <Activity className="w-4 h-4" />)}
+            {option(true, "Curve", <Spline className="w-4 h-4" />)}
+        </div>
+    );
+}
+
+/**
+ * The card image, with each adjusting area's part of it redrawn through that
+ * area's filter. Every layer starts from the original image, so where areas
+ * overlap the later one wins - as in the exported image.
+ */
+function Artwork({ url, bleed, layers, onError }: {
+    url: string;
+    bleed: number;
+    layers: AdjustedLayer[];
+    onError?: () => void;
+}) {
+    const placement = {
+        href: url,
+        x: -bleed,
+        y: -bleed,
+        width: CARD_WIDTH + 2 * bleed,
+        height: CARD_HEIGHT + 2 * bleed,
+        preserveAspectRatio: "none",
+    };
+    return (
+        <>
+            <image {...placement} onError={onError} />
+            {layers.map((layer) => (
+                <image
+                    key={layer.id}
+                    {...placement}
+                    clipPath={`url(#${ADJUST_ID}-clip-${layer.id})`}
+                    filter={`url(#${ADJUST_ID}-filter-${layer.id})`}
+                />
+            ))}
+        </>
+    );
+}
+
+/**
+ * The card art editing surface.
+ *
+ * An SVG whose content is laid out in card millimetres under one transform,
+ * so shapes, artwork and pointer all share a coordinate space and zooming is
+ * a single number. The artwork is the full image with its bleed: dimmed
+ * outside the card, clipped to the card's rounded corners inside it.
+ */
+export function CardArtCanvas() {
+    const containerRef = useRef<HTMLDivElement>(null);
+    const svgRef = useRef<SVGSVGElement>(null);
+    const dragRef = useRef<Drag | null>(null);
+    // When the last shape was finished, so the rest of the double-click that
+    // finished it does not start another.
+    const finishedAt = useRef(0);
+
+    const [size, setSize] = useState<{ width: number; height: number } | null>(null);
+    // Null while the card is fitted to the view - it then follows resizes.
+    const [view, setView] = useState<View | null>(null);
+    const [draft, setDraft] = useState<{ tool: CardArtTool; points: Vertex[] }>({ tool: "select", points: [] });
+    // Whether new points are curve points rather than corners.
+    const [curveMode, setCurveMode] = useState(false);
+    const [cursor, setCursor] = useState<Point | null>(null);
+    const [vertex, setVertex] = useState<{ shapeId: string; ref: VertexRef } | null>(null);
+    const [spaceHeld, setSpaceHeld] = useState(false);
+    const [isPanning, setIsPanning] = useState(false);
+    const [dimArt, setDimArt] = useState(false);
+    const [failedUrl, setFailedUrl] = useState<string | null>(null);
+
+    const image = useCardArtStore((s) => s.image);
+    const bleed = useCardArtStore((s) => s.bleed);
+    const shapes = useCardArtStore((s) => s.shapes);
+    const selectedId = useCardArtStore((s) => s.selectedId);
+    const tool = useCardArtStore((s) => s.tool);
+    const canUndo = useCardArtStore((s) => s.past.length > 0 || s.editStart !== null);
+    const canRedo = useCardArtStore((s) => s.future.length > 0);
+    const select = useCardArtStore((s) => s.select);
+    const setTool = useCardArtStore((s) => s.setTool);
+    const commit = useCardArtStore((s) => s.commit);
+    const preview = useCardArtStore((s) => s.preview);
+    const endPreview = useCardArtStore((s) => s.endPreview);
+    const undo = useCardArtStore((s) => s.undo);
+    const redo = useCardArtStore((s) => s.redo);
+
+    const imageUrl = useMemo(() => toDisplayUrl(image), [image]);
+    const imageFailed = !!imageUrl && failedUrl === imageUrl;
+    const layers = useMemo(() => adjustedLayers(shapes), [shapes]);
+
+    const activeView = view ?? (size && size.width > 0 && size.height > 0
+        ? fitView(size.width, size.height, bleed)
+        : null);
+
+    // Pointer and wheel handlers read the view between renders; a ref keeps
+    // fast wheel events from zooming from a stale one.
+    const viewRef = useRef<View | null>(activeView);
+    useLayoutEffect(() => {
+        viewRef.current = activeView;
+    });
+
+    const selected = shapes.find((shape) => shape.id === selectedId) ?? null;
+    const holeTarget = selected?.kind === "area" ? selected : null;
+    const drawing = tool === "area" || tool === "line" || (tool === "hole" && !!holeTarget);
+    const closes = tool === "area" || tool === "hole";
+    // The draft belongs to the tool it was started with; switching tools drops it.
+    const draftPoints = draft.tool === tool ? draft.points : [];
+    const activeVertex = vertex && selected && vertex.shapeId === selected.id && isValidVertex(selected, vertex.ref)
+        ? vertex.ref
+        : null;
+
+    const updateView = (next: View) => {
+        viewRef.current = next;
+        setView(next);
+    };
+
+    const zoomBy = (factor: number) => {
+        const current = viewRef.current;
+        if (!current || !size) return;
+        updateView(zoomAt(current, factor, size.width / 2, size.height / 2));
+    };
+
+    useEffect(() => {
+        const element = containerRef.current;
+        if (!element) return;
+        const observer = new ResizeObserver(([entry]) => {
+            setSize({ width: entry.contentRect.width, height: entry.contentRect.height });
+        });
+        observer.observe(element);
+        return () => observer.disconnect();
+    }, []);
+
+    // Native listener: React's wheel handler is passive and cannot stop the
+    // webview from scrolling or zooming the whole page.
+    useEffect(() => {
+        const element = containerRef.current;
+        if (!element) return;
+        const onWheel = (event: WheelEvent) => {
+            event.preventDefault();
+            const current = viewRef.current;
+            if (!current) return;
+            const rect = element.getBoundingClientRect();
+            const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+            const factor = Math.exp(-clamp(delta, -200, 200) * 0.002);
+            const next = zoomAt(current, factor, event.clientX - rect.left, event.clientY - rect.top);
+            viewRef.current = next;
+            setView(next);
+        };
+        element.addEventListener("wheel", onWheel, { passive: false });
+        return () => element.removeEventListener("wheel", onWheel);
+    }, []);
+
+    const toCard = (event: { clientX: number; clientY: number }): Point | null => {
+        const current = viewRef.current;
+        const element = containerRef.current;
+        if (!current || !element) return null;
+        const rect = element.getBoundingClientRect();
+        return {
+            x: (event.clientX - rect.left - current.x) / current.scale,
+            y: (event.clientY - rect.top - current.y) / current.scale,
+        };
+    };
+
+    const finishDraft = (closed: boolean) => {
+        const points = draftPoints;
+        if (tool === "line") {
+            if (points.length < (closed ? MIN_AREA_POINTS : MIN_LINE_POINTS)) return;
+            const line = createLine(points, closed, shapes);
+            commit((list) => [...list, line]);
+            select(line.id);
+        } else if (tool === "area") {
+            if (points.length < MIN_AREA_POINTS) return;
+            const area = createArea(points, shapes);
+            commit((list) => [...list, area]);
+            select(area.id);
+        } else if (tool === "hole") {
+            if (points.length < MIN_AREA_POINTS || !holeTarget) return;
+            const targetId = holeTarget.id;
+            commit((list) => list.map((shape) => (shape.id === targetId ? addHole(shape, points) : shape)));
+            setTool("select");
+        } else {
+            return;
+        }
+        finishedAt.current = performance.now();
+        setDraft({ tool, points: [] });
+    };
+
+    const toggleVertex = (shape: Shape, ref: VertexRef) => {
+        const current = shapeRings(shape)[ref.ring]?.[ref.index];
+        if (!current) return;
+        const targetId = shape.id;
+        commit((list) => list.map((s) => (s.id === targetId ? setVertexSmooth(s, ref, !current.smooth) : s)));
+    };
+
+    const deleteSelection = () => {
+        if (!selected) return;
+        const targetId = selected.id;
+        if (activeVertex) {
+            const result = removeVertex(selected, activeVertex);
+            commit((list) => (result
+                ? list.map((shape) => (shape.id === targetId ? result : shape))
+                : list.filter((shape) => shape.id !== targetId)));
+            setVertex(null);
+            return;
+        }
+        commit((list) => list.filter((shape) => shape.id !== targetId));
+        select(null);
+    };
+
+    // Keyboard shortcuts. Re-bound every render so they see current state.
+    useEffect(() => {
+        const onKeyDown = (event: KeyboardEvent) => {
+            const target = event.target instanceof Element ? event.target : null;
+            if (target?.closest(OWNS_KEYS)) return;
+            // Keys that would also press a focused button only act once the
+            // canvas, or nothing in particular, has focus.
+            const onCanvas = !target || target === document.body || !!svgRef.current?.contains(target);
+            const key = event.key;
+            const mod = event.ctrlKey || event.metaKey;
+
+            if (mod && key.toLowerCase() === "z") {
+                event.preventDefault();
+                if (drawing && draftPoints.length > 0) {
+                    setDraft({ tool, points: draftPoints.slice(0, -1) });
+                } else if (event.shiftKey) {
+                    redo();
+                } else {
+                    undo();
+                }
+                return;
+            }
+            if (mod && key.toLowerCase() === "y") {
+                event.preventDefault();
+                redo();
+                return;
+            }
+            if (mod || event.altKey) return;
+
+            if (key === " ") {
+                if (!onCanvas) return;
+                event.preventDefault();
+                setSpaceHeld(true);
+                return;
+            }
+            if (key === "Escape") {
+                if (draftPoints.length > 0) setDraft({ tool, points: [] });
+                else if (tool === "hole") setTool("select");
+                else if (activeVertex) setVertex(null);
+                else select(null);
+                return;
+            }
+            if (key === "Enter") {
+                if (!onCanvas || !drawing) return;
+                event.preventDefault();
+                finishDraft(closes);
+                return;
+            }
+            if (key === "Backspace" || key === "Delete") {
+                if (!onCanvas) return;
+                event.preventDefault();
+                if (draftPoints.length > 0) setDraft({ tool, points: draftPoints.slice(0, -1) });
+                else if (tool === "select") deleteSelection();
+                return;
+            }
+
+            if (key.toLowerCase() === "c") {
+                // Switches the selected point or, while drawing, the kind of
+                // point the next click places.
+                if (tool === "select" && selected && activeVertex) toggleVertex(selected, activeVertex);
+                else if (drawing) setCurveMode((on) => !on);
+                return;
+            }
+
+            const shortcut = TOOL_KEYS[key.toLowerCase()];
+            if (shortcut) {
+                setTool(shortcut);
+            } else if (key.toLowerCase() === "f") {
+                setView(null);
+            } else if (key === "+" || key === "=") {
+                zoomBy(1.25);
+            } else if (key === "-") {
+                zoomBy(0.8);
+            }
+        };
+        const onKeyUp = (event: KeyboardEvent) => {
+            if (event.key === " ") setSpaceHeld(false);
+        };
+        // Releasing space in another window would otherwise leave panning on.
+        const onBlur = () => setSpaceHeld(false);
+
+        window.addEventListener("keydown", onKeyDown);
+        window.addEventListener("keyup", onKeyUp);
+        window.addEventListener("blur", onBlur);
+        return () => {
+            window.removeEventListener("keydown", onKeyDown);
+            window.removeEventListener("keyup", onKeyUp);
+            window.removeEventListener("blur", onBlur);
+        };
+    });
+
+    const capture = (event: ReactPointerEvent<SVGSVGElement>) => {
+        event.currentTarget.setPointerCapture?.(event.pointerId);
+    };
+
+    const handlePointerDown = (event: ReactPointerEvent<SVGSVGElement>) => {
+        svgRef.current?.focus({ preventScroll: true });
+        const point = toCard(event);
+        const current = viewRef.current;
+        if (!point || !current) return;
+
+        if (event.button === 1 || (event.button === 0 && (tool === "pan" || spaceHeld))) {
+            event.preventDefault();
+            dragRef.current = {
+                kind: "pan",
+                pointerId: event.pointerId,
+                startX: event.clientX,
+                startY: event.clientY,
+                view: current,
+            };
+            capture(event);
+            setIsPanning(true);
+            return;
+        }
+        if (event.button !== 0) return;
+
+        if (drawing) {
+            if (draftPoints.length === 0 && performance.now() - finishedAt.current < 350) return;
+            const near = (a: Point, b: Point, pixels: number) => distance(a, b) * current.scale <= pixels;
+            if (draftPoints.length >= MIN_AREA_POINTS && near(point, draftPoints[0], CLOSE_RADIUS)) {
+                finishDraft(true);
+                return;
+            }
+            const last = draftPoints[draftPoints.length - 1];
+            // The second press of a double-click lands on the point just placed.
+            if (last && near(point, last, DRAG_THRESHOLD)) return;
+            // Shift places the other kind of point, for a single corner in a curve or the reverse.
+            const smooth = curveMode !== event.shiftKey;
+            setDraft({ tool, points: [...draftPoints, withSmooth(roundPoint(point), smooth)] });
+            return;
+        }
+
+        if (tool !== "select") return;
+        const target = event.target instanceof Element ? event.target : null;
+
+        const vertexAttribute = target?.getAttribute("data-vertex");
+        if (vertexAttribute && selected) {
+            const [ring, index] = vertexAttribute.split(":").map(Number);
+            const ref = { ring, index };
+            const grabbed = shapeRings(selected)[ring]?.[index] ?? point;
+            setVertex({ shapeId: selected.id, ref });
+            dragRef.current = {
+                kind: "vertex",
+                pointerId: event.pointerId,
+                shapeId: selected.id,
+                ref,
+                offset: { x: grabbed.x - point.x, y: grabbed.y - point.y },
+                startX: event.clientX,
+                startY: event.clientY,
+                moved: false,
+            };
+            capture(event);
+            return;
+        }
+
+        const shapeId = target?.getAttribute("data-shape");
+        const shape = shapeId ? shapes.find((s) => s.id === shapeId) : undefined;
+        if (shape) {
+            if (shape.id !== selectedId) setVertex(null);
+            select(shape.id);
+            dragRef.current = {
+                kind: "move",
+                pointerId: event.pointerId,
+                shape,
+                startPoint: point,
+                startX: event.clientX,
+                startY: event.clientY,
+                moved: false,
+            };
+            capture(event);
+            return;
+        }
+
+        select(null);
+        setVertex(null);
+    };
+
+    const handlePointerMove = (event: ReactPointerEvent<SVGSVGElement>) => {
+        const point = toCard(event);
+        if (!point) return;
+        if (drawing) setCursor(point);
+
+        const drag = dragRef.current;
+        if (!drag || drag.pointerId !== event.pointerId) return;
+
+        if (drag.kind === "pan") {
+            updateView({
+                ...drag.view,
+                x: drag.view.x + event.clientX - drag.startX,
+                y: drag.view.y + event.clientY - drag.startY,
+            });
+        } else if (drag.kind === "vertex") {
+            // A click - or a double-click to switch the point - must not nudge it.
+            if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) {
+                return;
+            }
+            drag.moved = true;
+            const to = roundPoint({ x: point.x + drag.offset.x, y: point.y + drag.offset.y });
+            preview((list) => list.map((shape) => (shape.id === drag.shapeId ? moveVertex(shape, drag.ref, to) : shape)));
+        } else {
+            if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) {
+                return;
+            }
+            drag.moved = true;
+            const dx = point.x - drag.startPoint.x;
+            const dy = point.y - drag.startPoint.y;
+            // Always from the shape as it was, so rounding never accumulates.
+            const moved = translateShape(drag.shape, dx, dy);
+            preview((list) => list.map((shape) => (shape.id === drag.shape.id ? moved : shape)));
+        }
+    };
+
+    const handlePointerUp = (event: ReactPointerEvent<SVGSVGElement>) => {
+        const drag = dragRef.current;
+        if (!drag || drag.pointerId !== event.pointerId) return;
+        dragRef.current = null;
+        if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+            event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+        if (drag.kind === "pan") {
+            setIsPanning(false);
+        } else {
+            endPreview();
+        }
+    };
+
+    const handleDoubleClick = (event: ReactMouseEvent<SVGSVGElement>) => {
+        const point = toCard(event);
+        const current = viewRef.current;
+        if (!point || !current) return;
+
+        if (drawing) {
+            finishDraft(closes);
+            return;
+        }
+        if (tool !== "select" || !selected) return;
+
+        const target = event.target instanceof Element ? event.target : null;
+        const vertexAttribute = target?.getAttribute("data-vertex");
+        if (vertexAttribute) {
+            const [ring, index] = vertexAttribute.split(":").map(Number);
+            const ref = { ring, index };
+            toggleVertex(selected, ref);
+            setVertex({ shapeId: selected.id, ref });
+            return;
+        }
+
+        const hit = nearestSegment(selected, point);
+        if (!hit || hit.distance * current.scale > INSERT_RADIUS) return;
+        const ref = { ring: hit.ring, index: hit.index };
+        const targetId = selected.id;
+        // A point added to a curve keeps it curving.
+        const inserted = withSmooth(roundPoint(hit.point), hit.curved);
+        commit((list) => list.map((shape) => (shape.id === targetId ? insertVertex(shape, ref, inserted) : shape)));
+        setVertex({ shapeId: targetId, ref });
+    };
+
+    const cursorStyle = isPanning
+        ? "grabbing"
+        : tool === "pan" || spaceHeld
+          ? "grab"
+          : drawing
+            ? "crosshair"
+            : "default";
+
+    const visibleShapes = shapes.filter((shape) => !shape.hidden);
+    // Lines over areas: they are thin, and a line under an area could not be clicked.
+    const orderedShapes = [
+        ...visibleShapes.filter((shape) => shape.kind === "area"),
+        ...visibleShapes.filter((shape) => shape.kind === "line"),
+    ];
+
+    return (
+        <div ref={containerRef} className="absolute inset-0 overflow-hidden">
+            {activeView && (
+                <svg
+                    ref={svgRef}
+                    tabIndex={-1}
+                    className="absolute inset-0 w-full h-full outline-none select-none touch-none"
+                    style={{ cursor: cursorStyle }}
+                    onPointerDown={handlePointerDown}
+                    onPointerMove={handlePointerMove}
+                    onPointerUp={handlePointerUp}
+                    onPointerCancel={handlePointerUp}
+                    onPointerLeave={() => setCursor(null)}
+                    onDoubleClick={handleDoubleClick}
+                    onContextMenu={(event) => event.preventDefault()}
+                >
+                    <defs>
+                        <clipPath id={CLIP_ID}>
+                            <rect x={0} y={0} width={CARD_WIDTH} height={CARD_HEIGHT} rx={MTG_CORNER_RADIUS} />
+                        </clipPath>
+                        {layers.map((layer) => (
+                            <Fragment key={layer.id}>
+                                <clipPath id={`${ADJUST_ID}-clip-${layer.id}`}>
+                                    <path d={layer.d} clipRule="evenodd" />
+                                </clipPath>
+                                {/* sRGB, as the exported image is worked out in. */}
+                                <filter
+                                    id={`${ADJUST_ID}-filter-${layer.id}`}
+                                    filterUnits="userSpaceOnUse"
+                                    x={layer.box.x}
+                                    y={layer.box.y}
+                                    width={layer.box.width}
+                                    height={layer.box.height}
+                                    colorInterpolationFilters="sRGB"
+                                >
+                                    <feColorMatrix type="matrix" values={layer.values} />
+                                </filter>
+                            </Fragment>
+                        ))}
+                    </defs>
+                    <g transform={`translate(${activeView.x} ${activeView.y}) scale(${activeView.scale})`}>
+                        <rect
+                            x={0}
+                            y={0}
+                            width={CARD_WIDTH}
+                            height={CARD_HEIGHT}
+                            rx={MTG_CORNER_RADIUS}
+                            fill="#ffffff"
+                            fillOpacity={0.05}
+                        />
+                        {imageUrl && !imageFailed && (
+                            <g opacity={dimArt ? 0.35 : 1}>
+                                {/* The whole image, bleed and all, faintly; then the card at full strength. */}
+                                <g opacity={0.3}>
+                                    <Artwork url={imageUrl} bleed={bleed} layers={layers} onError={() => setFailedUrl(imageUrl)} />
+                                </g>
+                                <g clipPath={`url(#${CLIP_ID})`}>
+                                    <Artwork url={imageUrl} bleed={bleed} layers={layers} />
+                                </g>
+                            </g>
+                        )}
+                        <rect
+                            x={0}
+                            y={0}
+                            width={CARD_WIDTH}
+                            height={CARD_HEIGHT}
+                            rx={MTG_CORNER_RADIUS}
+                            fill="none"
+                            stroke="#ffffff"
+                            strokeOpacity={0.5}
+                            strokeWidth={1}
+                            vectorEffect="non-scaling-stroke"
+                            pointerEvents="none"
+                        />
+
+                        {orderedShapes.map((shape) => (
+                            <ShapeView key={shape.id} shape={shape} selected={shape.id === selectedId} />
+                        ))}
+
+                        {selected && !selected.hidden && tool !== "pan" && (
+                            <Handles shape={selected} scale={activeView.scale} activeVertex={activeVertex} />
+                        )}
+
+                        {drawing && (
+                            <DraftView
+                                points={draftPoints}
+                                cursor={cursor}
+                                closes={closes}
+                                canClose={draftPoints.length >= MIN_AREA_POINTS}
+                                scale={activeView.scale}
+                            />
+                        )}
+                    </g>
+                </svg>
+            )}
+
+            <div className="absolute top-3 left-3 flex flex-col items-start gap-2">
+                <div className="flex items-center gap-1 p-1 rounded-lg bg-(--bg-surface) border border-(--border) backdrop-blur-md">
+                    <ToolButton name="Select" keys="V" isActive={tool === "select"} onPress={() => setTool("select")}>
+                        <MousePointer2 className="w-4 h-4" />
+                    </ToolButton>
+                    <ToolButton name="Area" keys="A" isActive={tool === "area"} onPress={() => setTool("area")}>
+                        <Pentagon className="w-4 h-4" />
+                    </ToolButton>
+                    <ToolButton name="Line" keys="L" isActive={tool === "line"} onPress={() => setTool("line")}>
+                        <PenLine className="w-4 h-4" />
+                    </ToolButton>
+                    <ToolButton name="Pan" keys="H" isActive={tool === "pan"} onPress={() => setTool("pan")}>
+                        <Hand className="w-4 h-4" />
+                    </ToolButton>
+                </div>
+                {drawing && <PointKindPicker curve={curveMode} onChange={setCurveMode} />}
+            </div>
+
+            <div className="absolute top-3 right-3 flex items-center gap-1 p-1 rounded-lg bg-(--bg-surface) border border-(--border) backdrop-blur-md">
+                <IconButton name="Undo" keys="Ctrl+Z" isDisabled={!canUndo} onPress={undo}>
+                    <Undo2 className="w-4 h-4" />
+                </IconButton>
+                <IconButton name="Redo" keys="Ctrl+Shift+Z" isDisabled={!canRedo} onPress={redo}>
+                    <Redo2 className="w-4 h-4" />
+                </IconButton>
+                <IconButton name="Zoom out" keys="-" onPress={() => zoomBy(0.8)}>
+                    <ZoomOut className="w-4 h-4" />
+                </IconButton>
+                <IconButton name="Zoom in" keys="+" onPress={() => zoomBy(1.25)}>
+                    <ZoomIn className="w-4 h-4" />
+                </IconButton>
+                <IconButton name="Fit" keys="F" onPress={() => setView(null)}>
+                    <Maximize className="w-4 h-4" />
+                </IconButton>
+                <IconButton name="Dim art" isActive={dimArt} onPress={() => setDimArt((dim) => !dim)}>
+                    <Contrast className="w-4 h-4" />
+                </IconButton>
+            </div>
+
+            {!image && (
+                <div className="absolute inset-x-0 top-16 flex justify-center pointer-events-none">
+                    <p className="text-sm px-3 py-1.5 rounded-lg bg-(--bg-surface) border border-(--border) opacity-80">
+                        Choose the card's artwork in the sidebar to trace over it
+                    </p>
+                </div>
+            )}
+            {imageFailed && (
+                <div className="absolute inset-x-0 top-16 flex justify-center pointer-events-none">
+                    <p className="text-sm text-warning px-3 py-1.5 rounded-lg bg-(--bg-surface) border border-warning">
+                        The card image could not be loaded
+                    </p>
+                </div>
+            )}
+
+        </div>
+    );
+}

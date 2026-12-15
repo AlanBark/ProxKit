@@ -89,8 +89,15 @@ export async function uniqueProjectPath(folder: string, base: string): Promise<s
     return join(folder, candidate(n));
 }
 
-/** The path a project would have if renamed, keeping it in the same folder. */
+/**
+ * The path a project would have if renamed, keeping it in the same folder and
+ * keeping its extension - card art projects are renamed from the same shelf.
+ */
 export async function renamedProjectPath(path: string, newName: string): Promise<string> {
-    const folder = path.slice(0, Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")));
-    return join(folder, `${newName}.${PROJECT_EXTENSION}`);
+    const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+    const folder = path.slice(0, cut);
+    const fileName = path.slice(cut + 1);
+    const dot = fileName.lastIndexOf(".");
+    const extension = dot > 0 ? fileName.slice(dot + 1) : PROJECT_EXTENSION;
+    return join(folder, `${newName}.${extension}`);
 }

@@ -83,8 +83,16 @@ export interface SerializeInput {
     cardOrder: string[];
 }
 
-/** Builds the object written to disk. Pure - no filesystem access. */
-export function serializeProject(input: SerializeInput): ProjectFile {
+/**
+ * Builds the object written to disk. Pure - no filesystem access.
+ *
+ * `savedAt` is a parameter so that two serializations can be compared for a
+ * real change without the clock making every one of them different.
+ */
+export function serializeProject(
+    input: SerializeInput,
+    savedAt: string = new Date().toISOString()
+): ProjectFile {
     const cards: Record<string, ProjectCard> = {};
 
     // Only cards actually in the order are worth saving; anything else is
@@ -107,7 +115,7 @@ export function serializeProject(input: SerializeInput): ProjectFile {
     return {
         format: PROJECT_FORMAT,
         version: PROJECT_VERSION,
-        savedAt: new Date().toISOString(),
+        savedAt,
         settings: input.settings,
         defaultCardBack: toImageRef(input.defaultCardBack ?? undefined),
         cards,

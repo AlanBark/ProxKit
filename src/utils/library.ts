@@ -96,6 +96,14 @@ export async function saveTextFile(path: string, contents: string): Promise<void
     await invoke<void>("save_text_file", { path, contents });
 }
 
+/**
+ * Writes base64 data - a data URL will do - to a path chosen by the user, as
+ * the bytes it encodes. Desktop only.
+ */
+export async function saveBase64File(path: string, data: string): Promise<void> {
+    await invoke<void>("save_base64_file", { path, data });
+}
+
 /** Files with the given extension in a folder, newest first. Desktop only. */
 export async function listFiles(folder: string, extension: string): Promise<DirectoryEntry[]> {
     if (!isTauri) return [];

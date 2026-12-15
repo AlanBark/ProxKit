@@ -22,7 +22,7 @@ export const MTG_CORNER_RADIUS = 2.5;
 /**
  * DXF file structure constants
  */
-const DXF_HEADER = `0
+export const DXF_HEADER = `0
 SECTION
 2
 HEADER
@@ -41,7 +41,7 @@ SECTION
 2
 ENTITIES`;
 
-const DXF_FOOTER = `0
+export const DXF_FOOTER = `0
 ENDSEC
 0
 EOF`;
@@ -55,7 +55,7 @@ EOF`;
  * @param cornerRadius Corner radius in mm (default: 0 for sharp corners)
  * @returns DXF entity string
  */
-function generateDxfRectangle(
+export function generateDxfRectangle(
     rect: CardRectangle,
     layerName: string = "CUT_LINES",
     cornerRadius: number = 0

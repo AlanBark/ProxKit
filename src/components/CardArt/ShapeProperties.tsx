@@ -1,0 +1,315 @@
+import type { ReactNode } from "react";
+import { Button, Input, Select, SelectItem, Slider, Switch } from "@heroui/react";
+import { Activity, Moon, RotateCcw, Scissors, Spline, Sun, Trash2 } from "lucide-react";
+import { useCardArtStore } from "../../stores/cardArtStore";
+import { PATTERNS, getPattern, paramsWithDefaults, withPattern } from "../../utils/cardArt/patterns";
+import {
+    ADJUSTMENTS, ADJUST_MAX, ADJUST_MIN, LIGHTNESS, adjustValue, changesImage, stepLightness,
+    withAdjustment, withImageAdjust,
+} from "../../utils/cardArt/adjust";
+import { curveCount, setAllSmooth } from "../../utils/cardArt/geometry";
+import type { AreaShape, Shape } from "../../utils/cardArt/types";
+import { MIN_AREA_POINTS } from "../../utils/cardArt/types";
+
+type ShapeChange = (shape: Shape) => Shape;
+
+interface ChangeProps {
+    update: (change: ShapeChange) => void;
+    previewChange: (change: ShapeChange) => void;
+}
+
+/** Applies a change to the area only; the shape list may hold either kind. */
+function forArea(change: (area: AreaShape) => AreaShape): ShapeChange {
+    return (shape) => (shape.kind === "area" ? change(shape) : shape);
+}
+
+function formatValue(value: number, step: number, unit: string): string {
+    const decimals = step >= 1 ? 0 : step >= 0.1 ? 1 : 2;
+    return `${value.toFixed(decimals)}${unit === "°" ? "°" : ` ${unit}`}`;
+}
+
+function formatPercent(value: number): string {
+    return `${value > 0 ? "+" : ""}${value}%`;
+}
+
+/** Lightness first: it is the one with buttons, and the one most reached for. */
+const SHOWN_ADJUSTMENTS = [
+    ...ADJUSTMENTS.filter((adjustment) => adjustment.key === LIGHTNESS),
+    ...ADJUSTMENTS.filter((adjustment) => adjustment.key !== LIGHTNESS),
+];
+
+function Section({ title, note, children }: { title: string; note?: string; children: ReactNode }) {
+    return (
+        <section className="flex flex-col gap-3 pt-4 border-t border-(--border)">
+            <div>
+                <h4 className="text-xs font-semibold uppercase tracking-wider opacity-70">{title}</h4>
+                {note && <p className="text-xs opacity-60 mt-1">{note}</p>}
+            </div>
+            {children}
+        </section>
+    );
+}
+
+/** What the pen draws in the area. */
+function PenControls({ area, update, previewChange }: { area: AreaShape } & ChangeProps) {
+    const endPreview = useCardArtStore((state) => state.endPreview);
+    const pattern = getPattern(area.fill.type);
+    const params = pattern ? paramsWithDefaults(pattern, area.fill.params) : {};
+
+    return (
+        <Section title="Pen" note="Drawn by the cutter, from the DXF.">
+            <Select
+                label="Fill"
+                size="sm"
+                variant="flat"
+                radius="sm"
+                labelPlacement="outside"
+                selectedKeys={pattern ? new Set([pattern.id]) : new Set<string>()}
+                placeholder={pattern ? undefined : `Unknown pattern "${area.fill.type}"`}
+                disallowEmptySelection
+                onSelectionChange={(keys) => {
+                    if (keys === "all") return;
+                    const [key] = Array.from(keys);
+                    if (key !== undefined) update(forArea((a) => ({ ...a, fill: withPattern(a.fill, String(key)) })));
+                }}
+                classNames={{ trigger: "cursor-pointer" }}
+            >
+                {PATTERNS.map((option) => (
+                    <SelectItem key={option.id} description={option.description}>
+                        {option.label}
+                    </SelectItem>
+                ))}
+            </Select>
+
+            {pattern?.params.map((param) => (
+                <Slider
+                    key={param.key}
+                    size="sm"
+                    label={param.label}
+                    minValue={param.min}
+                    maxValue={param.max}
+                    step={param.step}
+                    value={params[param.key]}
+                    getValue={(value) => formatValue(Array.isArray(value) ? value[0] : value, param.step, param.unit)}
+                    onChange={(value) => {
+                        const next = Array.isArray(value) ? value[0] : value;
+                        previewChange(forArea((a) => ({
+                            ...a,
+                            fill: { ...a.fill, params: { ...a.fill.params, [param.key]: next } },
+                        })));
+                    }}
+                    onChangeEnd={() => endPreview()}
+                />
+            ))}
+
+            <Switch
+                size="sm"
+                isSelected={area.outline}
+                onValueChange={(outline) => update(forArea((a) => ({ ...a, outline })))}
+            >
+                Draw the outline
+            </Switch>
+        </Section>
+    );
+}
+
+/** What the area does to the printed card underneath it. */
+function ImageControls({ area, update, previewChange }: { area: AreaShape } & ChangeProps) {
+    const endPreview = useCardArtStore((state) => state.endPreview);
+    const hasImage = useCardArtStore((state) => !!state.image);
+    const lighter = stepLightness(area.adjust, "lighter");
+    const darker = stepLightness(area.adjust, "darker");
+
+    return (
+        <Section
+            title="Card image"
+            note={hasImage
+                ? "Changes the printed art inside the area. Save Image writes the result."
+                : "Changes the printed art inside the area, once the card has an image."}
+        >
+            <div className="grid grid-cols-2 gap-2">
+                <Button
+                    size="sm"
+                    radius="sm"
+                    variant="ghost"
+                    startContent={<Sun className="w-4 h-4" />}
+                    isDisabled={lighter === area.adjust}
+                    onPress={() => update(forArea((a) => withImageAdjust(a, stepLightness(a.adjust, "lighter"))))}
+                >
+                    Lighter
+                </Button>
+                <Button
+                    size="sm"
+                    radius="sm"
+                    variant="ghost"
+                    startContent={<Moon className="w-4 h-4" />}
+                    isDisabled={darker === area.adjust}
+                    onPress={() => update(forArea((a) => withImageAdjust(a, stepLightness(a.adjust, "darker"))))}
+                >
+                    Darker
+                </Button>
+            </div>
+
+            {SHOWN_ADJUSTMENTS.map((adjustment) => (
+                <Slider
+                    key={adjustment.key}
+                    size="sm"
+                    label={adjustment.label}
+                    minValue={ADJUST_MIN}
+                    maxValue={ADJUST_MAX}
+                    step={1}
+                    fillOffset={0}
+                    value={adjustValue(area.adjust, adjustment.key)}
+                    getValue={(value) => formatPercent(Array.isArray(value) ? value[0] : value)}
+                    onChange={(value) => {
+                        const next = Array.isArray(value) ? value[0] : value;
+                        previewChange(forArea((a) => withImageAdjust(a, withAdjustment(a.adjust, adjustment.key, next))));
+                    }}
+                    onChangeEnd={() => endPreview()}
+                />
+            ))}
+
+            <Button
+                size="sm"
+                radius="sm"
+                variant="light"
+                className="self-start"
+                startContent={<RotateCcw className="w-4 h-4" />}
+                isDisabled={!changesImage(area.adjust)}
+                onPress={() => update(forArea((a) => withImageAdjust(a, undefined)))}
+            >
+                Leave the image as it is
+            </Button>
+        </Section>
+    );
+}
+
+/** The path itself: its points, and for an area its holes. */
+function PathControls({ shape, update }: { shape: Shape; update: (change: ShapeChange) => void }) {
+    const setTool = useCardArtStore((state) => state.setTool);
+    const tool = useCardArtStore((state) => state.tool);
+    const { curves, points } = curveCount(shape);
+
+    return (
+        <Section
+            title="Path"
+            note="Double-click a point on the card, or select it and press C, to switch just that point between corner and curve."
+        >
+            <div className="grid grid-cols-2 gap-2">
+                <Button
+                    size="sm"
+                    radius="sm"
+                    variant="ghost"
+                    startContent={<Activity className="w-4 h-4" />}
+                    isDisabled={curves === 0}
+                    onPress={() => update((s) => setAllSmooth(s, false))}
+                >
+                    All corners
+                </Button>
+                <Button
+                    size="sm"
+                    radius="sm"
+                    variant="ghost"
+                    startContent={<Spline className="w-4 h-4" />}
+                    isDisabled={curves === points}
+                    onPress={() => update((s) => setAllSmooth(s, true))}
+                >
+                    All curves
+                </Button>
+            </div>
+
+            {shape.kind === "line" && (
+                <Switch
+                    size="sm"
+                    isSelected={shape.closed}
+                    isDisabled={shape.points.length < MIN_AREA_POINTS}
+                    onValueChange={(closed) => update((s) => (s.kind === "line" ? { ...s, closed } : s))}
+                >
+                    Closed loop
+                </Switch>
+            )}
+
+            {shape.kind === "area" && (
+                <div className="flex flex-col gap-2">
+                    <div className="flex gap-2">
+                        <Button
+                            size="sm"
+                            radius="sm"
+                            variant={tool === "hole" ? "solid" : "ghost"}
+                            startContent={<Scissors className="w-4 h-4" />}
+                            onPress={() => setTool(tool === "hole" ? "select" : "hole")}
+                        >
+                            {tool === "hole" ? "Cancel hole" : "Cut a hole"}
+                        </Button>
+                        {shape.rings.length > 1 && (
+                            <Button
+                                size="sm"
+                                radius="sm"
+                                variant="light"
+                                onPress={() => update(forArea((a) => ({ ...a, rings: a.rings.slice(0, 1) })))}
+                            >
+                                Remove {shape.rings.length === 2 ? "hole" : `${shape.rings.length - 1} holes`}
+                            </Button>
+                        )}
+                    </div>
+                    <span className="text-xs opacity-60">
+                        A hole is left alone by the fill and the image changes - trace around the part
+                        of the area to keep clear.
+                    </span>
+                </div>
+            )}
+        </Section>
+    );
+}
+
+/** Settings for the selected shape. */
+export function ShapeProperties({ shape }: { shape: Shape }) {
+    const commit = useCardArtStore((state) => state.commit);
+    const preview = useCardArtStore((state) => state.preview);
+    const endPreview = useCardArtStore((state) => state.endPreview);
+    const select = useCardArtStore((state) => state.select);
+
+    const update = (change: ShapeChange) =>
+        commit((list) => list.map((s) => (s.id === shape.id ? change(s) : s)));
+    const previewChange = (change: ShapeChange) =>
+        preview((list) => list.map((s) => (s.id === shape.id ? change(s) : s)));
+
+    return (
+        <div className="flex flex-col gap-4">
+            <Input
+                size="sm"
+                radius="sm"
+                variant="flat"
+                label="Name"
+                labelPlacement="outside"
+                value={shape.name}
+                onValueChange={(name) => previewChange((s) => ({ ...s, name }))}
+                onBlur={() => endPreview()}
+            />
+
+            {shape.kind === "area" && (
+                <>
+                    <PenControls area={shape} update={update} previewChange={previewChange} />
+                    <ImageControls area={shape} update={update} previewChange={previewChange} />
+                </>
+            )}
+
+            <PathControls shape={shape} update={update} />
+
+            <Button
+                size="sm"
+                radius="sm"
+                color="danger"
+                variant="light"
+                className="self-start"
+                startContent={<Trash2 className="w-4 h-4" />}
+                onPress={() => {
+                    commit((list) => list.filter((s) => s.id !== shape.id));
+                    select(null);
+                }}
+            >
+                Delete {shape.kind === "area" ? "area" : "line"}
+            </Button>
+        </div>
+    );
+}
