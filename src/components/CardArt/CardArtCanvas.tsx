@@ -2,8 +2,8 @@ import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import type { PointerEvent as ReactPointerEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { Button, Tooltip } from "@heroui/react";
 import {
-    Activity, Contrast, Hand, Maximize, MousePointer2, PenLine, Pentagon, Redo2, Spline, Undo2, ZoomIn,
-    ZoomOut,
+    Activity, Contrast, Hand, Maximize, MousePointer2, PenLine, Pentagon, Redo2, Scissors, Spline, Undo2,
+    ZoomIn, ZoomOut,
 } from "lucide-react";
 import { useCardArtStore, type CardArtTool } from "../../stores/cardArtStore";
 import { CARD_DIMENSIONS } from "../../types/card";
@@ -83,6 +83,7 @@ type Drag =
 const TOOL_KEYS: Record<string, CardArtTool> = {
     v: "select",
     a: "area",
+    o: "hole",
     l: "line",
     h: "pan",
 };
@@ -361,37 +362,50 @@ function DraftView({ points, cursor, closes, canClose, scale }: {
     );
 }
 
-/** A tooltip's content: the control's name, then its key. */
-function Tip({ name, keys }: { name: string; keys?: string }) {
+/** A tooltip's content: the control's name, then its key - and why it is off, when it is. */
+function Tip({ name, keys, note }: { name: string; keys?: string; note?: string }) {
     return (
-        <span className="flex items-center gap-2">
-            {name}
-            {keys && <span className="opacity-60">{keys}</span>}
+        <span className="flex flex-col">
+            <span className="flex items-center gap-2">
+                {name}
+                {keys && <span className="opacity-60">{keys}</span>}
+            </span>
+            {note && <span className="text-xs opacity-60">{note}</span>}
         </span>
     );
 }
 
-function ToolButton({ name, keys, isActive, onPress, children }: {
+function ToolButton({ name, keys, isActive, isDisabled, disabledNote, onPress, children }: {
     name: string;
     keys: string;
     isActive: boolean;
+    isDisabled?: boolean;
+    disabledNote?: string;
     onPress: () => void;
     children: ReactNode;
 }) {
     return (
-        <Tooltip content={<Tip name={name} keys={keys} />} placement="bottom" delay={400}>
-            <Button
-                isIconOnly
-                size="sm"
-                radius="sm"
-                variant={isActive ? "solid" : "flat"}
-                color={isActive ? "primary" : "default"}
-                aria-label={name}
-                aria-pressed={isActive}
-                onPress={onPress}
-            >
-                {children}
-            </Button>
+        <Tooltip
+            content={<Tip name={name} keys={keys} note={isDisabled ? disabledNote : undefined} />}
+            placement="bottom"
+            delay={400}
+        >
+            {/* A disabled button cannot show a tooltip; the span can. */}
+            <span className="flex">
+                <Button
+                    isIconOnly
+                    size="sm"
+                    radius="sm"
+                    variant={isActive ? "solid" : "flat"}
+                    color={isActive ? "primary" : "default"}
+                    aria-label={name}
+                    aria-pressed={isActive}
+                    isDisabled={isDisabled}
+                    onPress={onPress}
+                >
+                    {children}
+                </Button>
+            </span>
         </Tooltip>
     );
 }
@@ -551,13 +565,20 @@ export function CardArtCanvas() {
 
     const selected = shapes.find((shape) => shape.id === selectedId) ?? null;
     const holeTarget = selected?.kind === "area" ? selected : null;
-    const drawing = tool === "area" || tool === "line" || (tool === "hole" && !!holeTarget);
+    const hasHoleTarget = !!holeTarget;
+    const drawing = tool === "area" || tool === "line" || (tool === "hole" && hasHoleTarget);
     const closes = tool === "area" || tool === "hole";
     // The draft belongs to the tool it was started with; switching tools drops it.
     const draftPoints = draft.tool === tool ? draft.points : [];
     const activeVertex = vertex && selected && vertex.shapeId === selected.id && isValidVertex(selected, vertex.ref)
         ? vertex.ref
         : null;
+
+    // A hole is cut into the selected area, so with no area selected - after
+    // an undo, or picking a line from the list - hole mode has nothing to do.
+    useEffect(() => {
+        if (tool === "hole" && !hasHoleTarget) setTool("select");
+    }, [tool, hasHoleTarget, setTool]);
 
     const updateView = (next: View) => {
         viewRef.current = next;
@@ -723,6 +744,7 @@ export function CardArtCanvas() {
 
             const shortcut = TOOL_KEYS[key.toLowerCase()];
             if (shortcut) {
+                if (shortcut === "hole" && !hasHoleTarget) return;
                 setTool(shortcut);
             } else if (key.toLowerCase() === "f") {
                 setView(null);
@@ -1032,6 +1054,16 @@ export function CardArtCanvas() {
                     </ToolButton>
                     <ToolButton name="Area" keys="A" isActive={tool === "area"} onPress={() => setTool("area")}>
                         <Pentagon className="w-4 h-4" />
+                    </ToolButton>
+                    <ToolButton
+                        name="Hole"
+                        keys="O"
+                        isActive={tool === "hole"}
+                        isDisabled={!hasHoleTarget}
+                        disabledNote="Select an area first"
+                        onPress={() => setTool(tool === "hole" ? "select" : "hole")}
+                    >
+                        <Scissors className="w-4 h-4" />
                     </ToolButton>
                     <ToolButton name="Line" keys="L" isActive={tool === "line"} onPress={() => setTool("line")}>
                         <PenLine className="w-4 h-4" />

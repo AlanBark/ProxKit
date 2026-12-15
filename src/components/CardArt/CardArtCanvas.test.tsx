@@ -280,5 +280,41 @@ describe("CardArtCanvas", () => {
         useTool("area");
         expect(checked("Curve")).toBe("true");
     });
+
+    it("cuts a hole with the toolbar's Hole tool, which needs an area selected", () => {
+        const { svg, click } = setup();
+        const hole = () => screen.getByRole("button", { name: "Hole" });
+
+        expect(hole().hasAttribute("disabled")).toBe(true);
+        fireEvent.keyDown(svg, { key: "o" });
+        expect(store().tool).toBe("select");
+
+        useTool("area");
+        click(10, 10);
+        click(50, 10);
+        click(50, 50);
+        click(10, 50);
+        fireEvent.keyDown(svg, { key: "Enter" });
+        afterFinishing();
+
+        expect(hole().hasAttribute("disabled")).toBe(false);
+        fireEvent.click(hole());
+        expect(store().tool).toBe("hole");
+        expect(hole().getAttribute("aria-pressed")).toBe("true");
+
+        click(20, 20);
+        click(30, 20);
+        click(30, 30);
+        fireEvent.keyDown(svg, { key: "Enter" });
+        const area = store().shapes[0];
+        expect(area.kind === "area" && area.rings).toHaveLength(2);
+        expect(store().tool).toBe("select");
+
+        // O does the same, and hole mode ends once no area is selected.
+        fireEvent.keyDown(svg, { key: "o" });
+        expect(store().tool).toBe("hole");
+        act(() => store().select(null));
+        expect(store().tool).toBe("select");
+    });
 });
 
