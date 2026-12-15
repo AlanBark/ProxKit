@@ -10,7 +10,8 @@ import type { Shape } from "../utils/cardArt/types";
  * useCardArtAutosave, exactly as a print-and-cut project does.
  */
 
-export type CardArtTool = "select" | "area" | "line" | "hole" | "pan";
+/** "text" is reviewing the words found on the card - see textReviewStore. */
+export type CardArtTool = "select" | "area" | "line" | "hole" | "pan" | "text";
 
 /** Undo steps kept. Each is a reference to an immutable shape list, so they are cheap. */
 const HISTORY_LIMIT = 200;

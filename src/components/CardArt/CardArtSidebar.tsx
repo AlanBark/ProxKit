@@ -161,8 +161,8 @@ function ShapeList() {
     if (shapes.length === 0) {
         return (
             <p className="text-sm opacity-60">
-                Nothing traced yet. Use the area tool (A) to outline a region to fill, or the line
-                tool (L) to trace along the centre of text.
+                Nothing traced yet. Use the area tool (A) to outline a region to fill, the line
+                tool (L) to draw a stroke, or the text tool (T) to trace the card's text.
             </p>
         );
     }

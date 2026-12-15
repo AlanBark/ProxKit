@@ -1,0 +1,120 @@
+import { invoke } from "@tauri-apps/api/core";
+import { CARD_DIMENSIONS } from "../../types/card";
+import type { FoundText } from "../../types/generated/FoundText";
+import type { ImagePoint } from "../../types/generated/ImagePoint";
+import type { TracedText } from "../../types/generated/TracedText";
+import { roundPoint } from "./geometry";
+import type { LineShape, Point, Shape, Vertex } from "./types";
+
+/**
+ * Text tracing: the Rust side finds the words on the card image, the user
+ * deletes the ones they do not want, and the Rust side traces the centre lines
+ * of the letters in the rest.
+ *
+ * Rust works in the image's pixels. Here they are put on the card, the image
+ * being stretched over the card and its bleed exactly as the editor draws it.
+ */
+
+/** A word found on the card, as a box in the image's pixels. */
+export interface TextWord {
+    id: string;
+    /** The four corners of its box, going round it. */
+    corners: ImagePoint[];
+    /** Which line of text it is on, in reading order. */
+    line: number;
+}
+
+/** An image's size in pixels, which found and traced points are measured in. */
+export interface ImageSize {
+    width: number;
+    height: number;
+}
+
+export function findCardText(path: string): Promise<FoundText> {
+    return invoke<FoundText>("find_card_text", { path });
+}
+
+export function traceCardText(path: string, words: TextWord[]): Promise<TracedText> {
+    return invoke<TracedText>("trace_card_text", { path, words: words.map((word) => word.corners) });
+}
+
+/** Where a point in the image falls on the card, in mm. */
+export function imageToCard(point: ImagePoint, size: ImageSize, bleed: number): Point {
+    // Multiplying before dividing keeps whole numbers whole.
+    return {
+        x: (point.x * (CARD_DIMENSIONS.width + 2 * bleed)) / size.width - bleed,
+        y: (point.y * (CARD_DIMENSIONS.height + 2 * bleed)) / size.height - bleed,
+    };
+}
+
+/** The middle of a word's box on the card. */
+export function wordCentre(word: TextWord, size: ImageSize, bleed: number): Point {
+    const points = word.corners.map((corner) => imageToCard(corner, size, bleed));
+    return {
+        x: points.reduce((sum, p) => sum + p.x, 0) / points.length,
+        y: points.reduce((sum, p) => sum + p.y, 0) / points.length,
+    };
+}
+
+function onCard(point: Point): boolean {
+    return point.x >= 0 && point.y >= 0 && point.x <= CARD_DIMENSIONS.width && point.y <= CARD_DIMENSIONS.height;
+}
+
+/**
+ * The words to review. Anything whose middle is out in the bleed is left out -
+ * it is trimmed off, and what the detector finds there is mostly the edge of
+ * the artwork.
+ */
+export function wordsOnCard(found: FoundText, bleed: number): TextWord[] {
+    return found.words
+        .map((word, index) => ({ id: `word-${index}`, corners: word.corners, line: word.line }))
+        .filter((word) => onCard(wordCentre(word, found, bleed)));
+}
+
+/** The words whose middle is inside the rectangle between two corners, in card mm. */
+export function wordsInRect(words: TextWord[], size: ImageSize, bleed: number, a: Point, b: Point): string[] {
+    const [left, right] = [Math.min(a.x, b.x), Math.max(a.x, b.x)];
+    const [top, bottom] = [Math.min(a.y, b.y), Math.max(a.y, b.y)];
+    return words
+        .filter((word) => {
+            const centre = wordCentre(word, size, bleed);
+            return centre.x >= left && centre.x <= right && centre.y >= top && centre.y <= bottom;
+        })
+        .map((word) => word.id);
+}
+
+/** The number after the last "Text N" in use, so traced lines carry on from it. */
+function nextTextNumber(shapes: Shape[]): number {
+    let highest = 0;
+    for (const shape of shapes) {
+        const match = /^Text (\d+)$/.exec(shape.name);
+        if (match) highest = Math.max(highest, Number(match[1]));
+    }
+    return highest + 1;
+}
+
+/**
+ * The traced strokes as lines on the card, in reading order: "Text 1",
+ * "Text 2" and on, after any already in `shapes`.
+ */
+export function tracedLines(traced: TracedText, bleed: number, shapes: Shape[]): LineShape[] {
+    let number = nextTextNumber(shapes);
+    const lines: LineShape[] = [];
+    for (const strokes of traced.words) {
+        for (const stroke of strokes) {
+            const points: Vertex[] = stroke.points.map((point) => {
+                const at = roundPoint(imageToCard(point, traced, bleed));
+                return point.smooth ? { ...at, smooth: true } : at;
+            });
+            if (points.length < 2) continue;
+            lines.push({
+                id: crypto.randomUUID(),
+                kind: "line",
+                name: `Text ${number++}`,
+                points,
+                closed: stroke.closed && points.length >= 3,
+            });
+        }
+    }
+    return lines;
+}

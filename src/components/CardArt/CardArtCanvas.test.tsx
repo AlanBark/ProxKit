@@ -1,9 +1,18 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { CardArtCanvas } from "./CardArtCanvas";
 import { useCardArtStore, type CardArtTool } from "../../stores/cardArtStore";
+import { useTextReviewStore } from "../../stores/textReviewStore";
+import type { FoundText } from "../../types/generated/FoundText";
+import type { TracedText } from "../../types/generated/TracedText";
 import type { AreaShape } from "../../utils/cardArt/types";
+
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({
+    invoke,
+    convertFileSrc: (path: string) => `asset://localhost/${path}`,
+}));
 
 /** Reports a fixed size at once, as the real observer would on first layout. */
 class FixedSizeObserver {
@@ -57,6 +66,8 @@ describe("CardArtCanvas", () => {
     beforeEach(() => {
         globalThis.ResizeObserver = FixedSizeObserver as unknown as typeof ResizeObserver;
         store().reset();
+        useTextReviewStore.getState().cancel();
+        invoke.mockReset();
     });
     afterEach(cleanup);
 
@@ -376,6 +387,114 @@ describe("CardArtCanvas", () => {
         moveTo(0);
         moveTo(-100);
         expect(viewOf(svg)).toEqual(released);
+    });
+
+    describe("text tracing", () => {
+        const PATH = "C:/cards/card.png";
+
+        /**
+         * Three words in a 690 x 940 image - 10px a mm over a card with 3mm
+         * bleed - at x 7, 22 and 37mm, 3mm tall from y 37mm.
+         */
+        const FOUND: FoundText = {
+            width: 690,
+            height: 940,
+            words: [100, 250, 400].map((left) => ({
+                corners: [
+                    { x: left, y: 400 },
+                    { x: left + 100, y: 400 },
+                    { x: left + 100, y: 430 },
+                    { x: left, y: 430 },
+                ],
+                line: 0,
+            })),
+        };
+
+        const stroke = (x: number) => ({
+            points: [
+                { x, y: 410, smooth: false },
+                { x: x + 50, y: 410, smooth: false },
+            ],
+            closed: false,
+        });
+
+        const wordBoxes = (svg: SVGSVGElement) => [...svg.querySelectorAll("[data-word]")];
+
+        it("needs the card's artwork on disk", () => {
+            setup();
+            expect(screen.getByRole("button", { name: "Text" }).hasAttribute("disabled")).toBe(true);
+        });
+
+        it("finds the words, takes out the ones deleted, and traces the rest into lines", async () => {
+            act(() => store().setImage({ kind: "path", path: PATH }));
+            const { svg, at } = setup();
+            invoke.mockResolvedValueOnce(FOUND);
+
+            fireEvent.keyDown(svg, { key: "t" });
+            expect(store().tool).toBe("text");
+            expect(invoke).toHaveBeenCalledWith("find_card_text", { path: PATH });
+            await waitFor(() => expect(wordBoxes(svg)).toHaveLength(3));
+
+            // Click the middle word and delete it; undo and redo work on the words.
+            const middle = wordBoxes(svg)[1];
+            fireEvent.pointerDown(middle, { ...at(27, 38), button: 0, pointerId: 1 });
+            fireEvent.pointerUp(svg, { ...at(27, 38), button: 0, pointerId: 1 });
+            expect(middle.getAttribute("fill-opacity")).toBe("0.4");
+            fireEvent.keyDown(svg, { key: "Delete" });
+            expect(wordBoxes(svg)).toHaveLength(2);
+            fireEvent.keyDown(svg, { key: "z", ctrlKey: true });
+            expect(wordBoxes(svg)).toHaveLength(3);
+            fireEvent.keyDown(svg, { key: "z", ctrlKey: true, shiftKey: true });
+            expect(wordBoxes(svg)).toHaveLength(2);
+            expect(store().shapes).toEqual([]);
+
+            // A box dragged round the first word selects just that one.
+            fireEvent.pointerDown(svg, { ...at(4, 34), button: 0, pointerId: 2 });
+            fireEvent.pointerMove(svg, { ...at(12, 38), pointerId: 2 });
+            fireEvent.pointerMove(svg, { ...at(19, 42), pointerId: 2 });
+            fireEvent.pointerUp(svg, { ...at(19, 42), button: 0, pointerId: 2 });
+            expect(wordBoxes(svg).map((box) => box.getAttribute("fill-opacity"))).toEqual(["0.4", "0.08"]);
+
+            const traced: TracedText = { width: 690, height: 940, words: [[stroke(110), stroke(170)], [stroke(410)]] };
+            invoke.mockResolvedValueOnce(traced);
+            fireEvent.keyDown(svg, { key: "Enter" });
+
+            await waitFor(() => expect(store().shapes).toHaveLength(3));
+            expect(invoke).toHaveBeenLastCalledWith("trace_card_text", {
+                path: PATH,
+                words: [FOUND.words[0].corners, FOUND.words[2].corners],
+            });
+            expect(store().shapes.map((shape) => shape.name)).toEqual(["Text 1", "Text 2", "Text 3"]);
+            expect(store().shapes[0]).toMatchObject({ kind: "line", points: [{ x: 8, y: 38 }, { x: 13, y: 38 }] });
+            expect(store().tool).toBe("select");
+            expect(wordBoxes(svg)).toHaveLength(0);
+
+            // All in one undo step.
+            fireEvent.keyDown(svg, { key: "z", ctrlKey: true });
+            expect(store().shapes).toEqual([]);
+        });
+
+        it("stops when another tool is picked, or with Escape once nothing is selected", async () => {
+            act(() => store().setImage({ kind: "path", path: PATH }));
+            const { svg } = setup();
+            invoke.mockResolvedValue(FOUND);
+
+            fireEvent.keyDown(svg, { key: "t" });
+            await waitFor(() => expect(wordBoxes(svg)).toHaveLength(3));
+            fireEvent.keyDown(svg, { key: "a" });
+            expect(store().tool).toBe("area");
+            expect(useTextReviewStore.getState().status).toBeNull();
+            expect(wordBoxes(svg)).toHaveLength(0);
+
+            fireEvent.keyDown(svg, { key: "t" });
+            await waitFor(() => expect(wordBoxes(svg)).toHaveLength(3));
+            fireEvent.keyDown(svg, { key: "a", ctrlKey: true });
+            fireEvent.keyDown(svg, { key: "Escape" });
+            expect(store().tool).toBe("text");
+            expect(useTextReviewStore.getState().selected).toEqual([]);
+            fireEvent.keyDown(svg, { key: "Escape" });
+            expect(store().tool).toBe("select");
+        });
     });
 });
 

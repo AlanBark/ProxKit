@@ -1,9 +1,11 @@
+mod card_text;
 mod commands;
 mod utils;
 
 use commands::{
-  delete_file, generate_cardlist, library_fetch, library_find, list_files, path_exists,
+  delete_file, find_card_text, generate_cardlist, library_fetch, library_find, list_files, path_exists,
   read_text_file, rename_file, save_base64_file, save_text_file, thumbnail_find, thumbnail_save,
+  trace_card_text,
 };
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -35,7 +37,9 @@ pub fn run() {
       path_exists,
       list_files,
       delete_file,
-      rename_file
+      rename_file,
+      find_card_text,
+      trace_card_text
     ])
     .run(tauri::generate_context!())
     .expect("error while running tauri application");

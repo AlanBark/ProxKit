@@ -2,13 +2,17 @@ import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import type { PointerEvent as ReactPointerEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { Button, Tooltip } from "@heroui/react";
 import {
-    Activity, Contrast, Hand, Maximize, MousePointer2, PenLine, Pentagon, Redo2, Scissors, Spline, Undo2,
-    ZoomIn, ZoomOut,
+    Activity, Contrast, Hand, Maximize, MousePointer2, PenLine, Pentagon, Redo2, ScanText, Scissors, Spline,
+    Undo2, ZoomIn, ZoomOut,
 } from "lucide-react";
 import { useCardArtStore, type CardArtTool } from "../../stores/cardArtStore";
+import { useTextReviewStore } from "../../stores/textReviewStore";
 import { CARD_DIMENSIONS } from "../../types/card";
 import { MTG_CORNER_RADIUS } from "../../utils/pdf/dxfGenerator";
 import { toDisplayUrl } from "../../utils/imageSource";
+import { tracedLines, wordsInRect } from "../../utils/cardArt/cardText";
+import { TextReviewBar, TextWordsLayer } from "./TextReview";
+import { Tip } from "./Tip";
 import {
     addHole, curveCount, curvePath, distance, insertVertex, isClosed, isValidVertex, moveVertex,
     nearestSegment, removeVertex, roundPoint, setVertexSmooth, shapePaths, shapeRings, translateShape,
@@ -79,6 +83,17 @@ type Drag =
         startPoint: Point;
         startX: number;
         startY: number;
+        moved: boolean;
+    }
+    | {
+        /** Dragging out a box to select the found words inside it. */
+        kind: "marquee";
+        pointerId: number;
+        startPoint: Point;
+        startX: number;
+        startY: number;
+        /** Shift adds what it takes in to the selection rather than replacing it. */
+        adding: boolean;
         moved: boolean;
     };
 
@@ -381,19 +396,6 @@ function DraftView({ points, cursor, closes, canClose, scale }: {
     );
 }
 
-/** A tooltip's content: the control's name, then its key - and why it is off, when it is. */
-function Tip({ name, keys, note }: { name: string; keys?: string; note?: string }) {
-    return (
-        <span className="flex flex-col">
-            <span className="flex items-center gap-2">
-                {name}
-                {keys && <span className="opacity-60">{keys}</span>}
-            </span>
-            {note && <span className="text-xs opacity-60">{note}</span>}
-        </span>
-    );
-}
-
 function ToolButton({ name, keys, isActive, isDisabled, disabledNote, onPress, children }: {
     name: string;
     keys: string;
@@ -555,6 +557,8 @@ export function CardArtCanvas() {
     const [isPanning, setIsPanning] = useState(false);
     const [dimArt, setDimArt] = useState(false);
     const [failedUrl, setFailedUrl] = useState<string | null>(null);
+    // Opposite corners of the box being dragged out to select found words.
+    const [marquee, setMarquee] = useState<[Point, Point] | null>(null);
 
     const image = useCardArtStore((s) => s.image);
     const bleed = useCardArtStore((s) => s.bleed);
@@ -570,6 +574,20 @@ export function CardArtCanvas() {
     const endPreview = useCardArtStore((s) => s.endPreview);
     const undo = useCardArtStore((s) => s.undo);
     const redo = useCardArtStore((s) => s.redo);
+
+    const reviewStatus = useTextReviewStore((s) => s.status);
+    const reviewSize = useTextReviewStore((s) => s.size);
+    const words = useTextReviewStore((s) => s.words);
+    const selectedWords = useTextReviewStore((s) => s.selected);
+    const canUndoWords = useTextReviewStore((s) => s.past.length > 0);
+    const canRedoWords = useTextReviewStore((s) => s.future.length > 0);
+    const startReview = useTextReviewStore((s) => s.start);
+    const selectWords = useTextReviewStore((s) => s.select);
+    const selectAllWords = useTextReviewStore((s) => s.selectAll);
+    const deleteWords = useTextReviewStore((s) => s.deleteSelected);
+    const undoWords = useTextReviewStore((s) => s.undo);
+    const redoWords = useTextReviewStore((s) => s.redo);
+    const cancelReview = useTextReviewStore((s) => s.cancel);
 
     const imageUrl = useMemo(() => toDisplayUrl(image), [image]);
     const imageFailed = !!imageUrl && failedUrl === imageUrl;
@@ -602,6 +620,36 @@ export function CardArtCanvas() {
     useEffect(() => {
         if (tool === "hole" && !hasHoleTarget) setTool("select");
     }, [tool, hasHoleTarget, setTool]);
+
+    // The text tool is on exactly while its review is: picking another tool
+    // drops the review, and the review ending - traced or cancelled - puts the
+    // select tool back.
+    const reviewing = reviewStatus !== null;
+    useEffect(() => {
+        if (tool !== "text" && reviewing) cancelReview();
+        else if (tool === "text" && !reviewing) setTool("select");
+    }, [tool, reviewing, cancelReview, setTool]);
+    useEffect(() => cancelReview, [cancelReview]);
+
+    // The text is found in the image file itself, so it has to be one on disk.
+    const imagePath = image?.kind === "path" ? image.path : null;
+
+    /** Finds the words on the card, to choose which to trace. */
+    const startText = () => {
+        if (!imagePath) return;
+        select(null);
+        setVertex(null);
+        void startReview(imagePath, bleed);
+        setTool("text");
+    };
+
+    const traceText = async () => {
+        const traced = await useTextReviewStore.getState().trace();
+        if (!traced) return;
+        const { shapes: current, bleed: currentBleed } = useCardArtStore.getState();
+        const lines = tracedLines(traced, currentBleed, current);
+        if (lines.length > 0) commit((list) => [...list, ...lines]);
+    };
 
     const updateView = (next: View) => {
         viewRef.current = next;
@@ -738,6 +786,8 @@ export function CardArtCanvas() {
             const key = event.key;
             const mod = event.ctrlKey || event.metaKey;
 
+            // While reviewing found text, undo and redo work on deleting words.
+            const [undoStep, redoStep] = tool === "text" ? [undoWords, redoWords] : [undo, redo];
             if (mod && key.toLowerCase() === "z") {
                 event.preventDefault();
                 // Z already held for zooming, repeating with Ctrl now down - not an undo.
@@ -745,15 +795,21 @@ export function CardArtCanvas() {
                 if (drawing && draftPoints.length > 0) {
                     setDraft({ tool, points: draftPoints.slice(0, -1) });
                 } else if (event.shiftKey) {
-                    redo();
+                    redoStep();
                 } else {
-                    undo();
+                    undoStep();
                 }
                 return;
             }
             if (mod && key.toLowerCase() === "y") {
                 event.preventDefault();
-                redo();
+                redoStep();
+                return;
+            }
+            if (mod && key.toLowerCase() === "a" && tool === "text") {
+                if (!onCanvas) return;
+                event.preventDefault();
+                selectAllWords();
                 return;
             }
             if (mod || event.altKey) return;
@@ -774,23 +830,34 @@ export function CardArtCanvas() {
                 return;
             }
             if (key === "Escape") {
-                if (draftPoints.length > 0) setDraft({ tool, points: [] });
+                if (tool === "text") {
+                    // Clears the selection first, then stops.
+                    if (selectedWords.length > 0) selectWords([]);
+                    else cancelReview();
+                } else if (draftPoints.length > 0) setDraft({ tool, points: [] });
                 else if (tool === "hole") setTool("select");
                 else if (activeVertex) setVertex(null);
                 else select(null);
                 return;
             }
             if (key === "Enter") {
-                if (!onCanvas || !drawing) return;
+                if (!onCanvas || !(drawing || tool === "text")) return;
                 event.preventDefault();
-                finishDraft(closes);
+                if (tool === "text") void traceText();
+                else finishDraft(closes);
                 return;
             }
             if (key === "Backspace" || key === "Delete") {
                 if (!onCanvas) return;
                 event.preventDefault();
-                if (draftPoints.length > 0) setDraft({ tool, points: draftPoints.slice(0, -1) });
+                if (tool === "text") deleteWords();
+                else if (draftPoints.length > 0) setDraft({ tool, points: draftPoints.slice(0, -1) });
                 else if (tool === "select") deleteSelection();
+                return;
+            }
+            if (key.toLowerCase() === "t") {
+                if (tool === "text") cancelReview();
+                else startText();
                 return;
             }
 
@@ -860,6 +927,28 @@ export function CardArtCanvas() {
             return;
         }
         if (event.button !== 0) return;
+
+        if (tool === "text") {
+            if (reviewStatus !== "reviewing") return;
+            const target = event.target instanceof Element ? event.target : null;
+            const wordId = target?.getAttribute("data-word");
+            const adding = event.shiftKey || event.ctrlKey || event.metaKey;
+            if (wordId) {
+                selectWords([wordId], adding ? "toggle" : "replace");
+                return;
+            }
+            dragRef.current = {
+                kind: "marquee",
+                pointerId: event.pointerId,
+                startPoint: point,
+                startX: event.clientX,
+                startY: event.clientY,
+                adding,
+                moved: false,
+            };
+            capture(event);
+            return;
+        }
 
         if (drawing) {
             if (draftPoints.length === 0 && performance.now() - finishedAt.current < 350) return;
@@ -939,6 +1028,12 @@ export function CardArtCanvas() {
                 x: drag.view.x + event.clientX - drag.startX,
                 y: drag.view.y + event.clientY - drag.startY,
             });
+        } else if (drag.kind === "marquee") {
+            if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) {
+                return;
+            }
+            drag.moved = true;
+            setMarquee([drag.startPoint, point]);
         } else if (drag.kind === "vertex") {
             // A click - or a double-click to switch the point - must not nudge it.
             if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) {
@@ -969,6 +1064,16 @@ export function CardArtCanvas() {
         }
         if (drag.kind === "pan") {
             setIsPanning(false);
+        } else if (drag.kind === "marquee") {
+            setMarquee(null);
+            const point = toCard(event);
+            if (drag.moved && point && reviewSize) {
+                const inside = wordsInRect(words, reviewSize, bleed, drag.startPoint, point);
+                selectWords(inside, drag.adding ? "add" : "replace");
+            } else if (!drag.adding) {
+                // A click on nothing clears the selection.
+                selectWords([]);
+            }
         } else {
             endPreview();
         }
@@ -1100,8 +1205,18 @@ export function CardArtCanvas() {
                             <ShapeView key={shape.id} shape={shape} selected={shape.id === selectedId} />
                         ))}
 
-                        {selected && !selected.hidden && tool !== "pan" && (
+                        {selected && !selected.hidden && tool !== "pan" && tool !== "text" && (
                             <Handles shape={selected} scale={activeView.scale} activeVertex={activeVertex} />
+                        )}
+
+                        {tool === "text" && reviewSize && (
+                            <TextWordsLayer
+                                words={words}
+                                size={reviewSize}
+                                bleed={bleed}
+                                selected={selectedWords}
+                                marquee={marquee}
+                            />
                         )}
 
                         {drawing && (
@@ -1138,18 +1253,45 @@ export function CardArtCanvas() {
                     <ToolButton name="Line" keys="L" isActive={tool === "line"} onPress={() => setTool("line")}>
                         <PenLine className="w-4 h-4" />
                     </ToolButton>
+                    <ToolButton
+                        name="Text"
+                        keys="T"
+                        isActive={tool === "text"}
+                        isDisabled={!imagePath}
+                        disabledNote="Choose the card's artwork first"
+                        onPress={() => (tool === "text" ? cancelReview() : startText())}
+                    >
+                        <ScanText className="w-4 h-4" />
+                    </ToolButton>
                     <ToolButton name="Pan" keys="H" isActive={tool === "pan"} onPress={() => setTool("pan")}>
                         <Hand className="w-4 h-4" />
                     </ToolButton>
                 </div>
                 {drawing && <PointKindPicker curve={curveMode} onChange={setCurveMode} />}
+                {tool === "text" && (
+                    <TextReviewBar
+                        onTrace={() => void traceText()}
+                        onRetry={startText}
+                        onCancel={cancelReview}
+                    />
+                )}
             </div>
 
             <div className="absolute top-3 right-3 flex items-center gap-1 p-1 rounded-lg bg-(--bg-surface) border border-(--border) backdrop-blur-md">
-                <IconButton name="Undo" keys="Ctrl+Z" isDisabled={!canUndo} onPress={undo}>
+                <IconButton
+                    name="Undo"
+                    keys="Ctrl+Z"
+                    isDisabled={tool === "text" ? !canUndoWords : !canUndo}
+                    onPress={tool === "text" ? undoWords : undo}
+                >
                     <Undo2 className="w-4 h-4" />
                 </IconButton>
-                <IconButton name="Redo" keys="Ctrl+Shift+Z" isDisabled={!canRedo} onPress={redo}>
+                <IconButton
+                    name="Redo"
+                    keys="Ctrl+Shift+Z"
+                    isDisabled={tool === "text" ? !canRedoWords : !canRedo}
+                    onPress={tool === "text" ? redoWords : redo}
+                >
                     <Redo2 className="w-4 h-4" />
                 </IconButton>
                 <IconButton name="Zoom out" keys="- or hold Z ↓" onPress={() => zoomBy(0.8)}>
