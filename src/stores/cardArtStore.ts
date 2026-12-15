@@ -27,6 +27,12 @@ export interface CardArtDocument {
 interface CardArtState extends CardArtDocument {
     /** The file autosave writes to. Null until the project is named. */
     projectPath: string | null;
+    /** The selected shapes - clicked, Shift-clicked or boxed in. */
+    selectedIds: string[];
+    /**
+     * The selected shape when exactly one is: what its settings, its point
+     * handles and the hole tool work on.
+     */
     selectedId: string | null;
     tool: CardArtTool;
 
@@ -46,7 +52,10 @@ interface CardArtState extends CardArtDocument {
     setImage: (image: ImageSource | null) => void;
     setBleed: (bleed: number) => void;
     setIncludeCardOutline: (include: boolean) => void;
+    /** Selects just this shape, or none. */
     select: (id: string | null) => void;
+    /** Selects these shapes, adding to or toggling the selection if asked. */
+    selectShapes: (ids: string[], mode?: "replace" | "add" | "toggle") => void;
     setTool: (tool: CardArtTool) => void;
 
     /** Changes the shapes as one undo step. */
@@ -69,9 +78,14 @@ function emptyDocument(): CardArtDocument {
     };
 }
 
+/** The selection as stored: the shapes, and the one shape when it is one. */
+function selection(ids: string[]): { selectedIds: string[]; selectedId: string | null } {
+    return { selectedIds: ids, selectedId: ids.length === 1 ? ids[0] : null };
+}
+
 function freshEditorState() {
     return {
-        selectedId: null,
+        ...selection([]),
         tool: "select" as CardArtTool,
         past: [],
         future: [],
@@ -83,9 +97,11 @@ function withStep(history: Shape[][], shapes: Shape[]): Shape[][] {
     return [...history, shapes].slice(-HISTORY_LIMIT);
 }
 
-/** Keeps the selection only if the shape still exists. */
-function keepSelection(shapes: Shape[], id: string | null): string | null {
-    return id && shapes.some((shape) => shape.id === id) ? id : null;
+/** Keeps the selected shapes that still exist. */
+function keepSelection(shapes: Shape[], ids: string[]) {
+    if (ids.length === 0) return selection(ids);
+    const present = new Set(shapes.map((shape) => shape.id));
+    return selection(ids.filter((id) => present.has(id)));
 }
 
 export const useCardArtStore = create<CardArtState>((set, get) => ({
@@ -102,7 +118,16 @@ export const useCardArtStore = create<CardArtState>((set, get) => ({
     setImage: (image) => set({ image, missingImage: null }),
     setBleed: (bleed) => set({ bleed }),
     setIncludeCardOutline: (include) => set({ includeCardOutline: include }),
-    select: (id) => set({ selectedId: id }),
+    select: (id) => set(selection(id ? [id] : [])),
+    selectShapes: (ids, mode = "replace") => set((state) => {
+        if (mode === "replace") return selection(ids);
+        const chosen = new Set(state.selectedIds);
+        for (const id of ids) {
+            if (mode === "toggle" && chosen.has(id)) chosen.delete(id);
+            else chosen.add(id);
+        }
+        return selection([...chosen]);
+    }),
     setTool: (tool) => set({ tool }),
 
     commit: (update) => {
@@ -114,7 +139,7 @@ export const useCardArtStore = create<CardArtState>((set, get) => ({
                 shapes,
                 past: withStep(state.past, state.shapes),
                 future: [],
-                selectedId: keepSelection(shapes, state.selectedId),
+                ...keepSelection(shapes, state.selectedIds),
             };
         });
     },
@@ -140,7 +165,7 @@ export const useCardArtStore = create<CardArtState>((set, get) => ({
                 shapes: previous,
                 past: state.past.slice(0, -1),
                 future: [state.shapes, ...state.future].slice(0, HISTORY_LIMIT),
-                selectedId: keepSelection(previous, state.selectedId),
+                ...keepSelection(previous, state.selectedIds),
             };
         });
     },
@@ -154,7 +179,7 @@ export const useCardArtStore = create<CardArtState>((set, get) => ({
                 shapes: next,
                 past: withStep(state.past, state.shapes),
                 future: rest,
-                selectedId: keepSelection(next, state.selectedId),
+                ...keepSelection(next, state.selectedIds),
             };
         });
     },

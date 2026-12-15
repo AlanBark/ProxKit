@@ -6,7 +6,7 @@ import { useCardArtStore, type CardArtTool } from "../../stores/cardArtStore";
 import { useTextReviewStore } from "../../stores/textReviewStore";
 import type { FoundText } from "../../types/generated/FoundText";
 import type { TracedText } from "../../types/generated/TracedText";
-import type { AreaShape } from "../../utils/cardArt/types";
+import type { AreaShape, LineShape } from "../../utils/cardArt/types";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({
@@ -387,6 +387,65 @@ describe("CardArtCanvas", () => {
         moveTo(0);
         moveTo(-100);
         expect(viewOf(svg)).toEqual(released);
+    });
+
+    describe("selecting several shapes", () => {
+        const stroke = (id: string, x: number): LineShape => ({
+            id, kind: "line", name: id, points: [{ x, y: 20 }, { x: x + 5, y: 20 }], closed: false,
+        });
+        const shapeAt = (svg: SVGSVGElement, id: string) => svg.querySelector(`[data-shape="${id}"]`)!;
+
+        beforeEach(() => {
+            act(() => store().commit(() => [stroke("a", 10), stroke("b", 20), stroke("c", 40)]));
+        });
+
+        it("selects what a box dragged round them takes in, and deletes them in one step", () => {
+            const { svg, at } = setup();
+            fireEvent.pointerDown(svg, { ...at(5, 15), button: 0, pointerId: 1 });
+            fireEvent.pointerMove(svg, { ...at(20, 22), pointerId: 1 });
+            fireEvent.pointerMove(svg, { ...at(30, 25), pointerId: 1 });
+            expect(svg.querySelectorAll("rect[stroke-dasharray]")).toHaveLength(1);
+            fireEvent.pointerUp(svg, { ...at(30, 25), button: 0, pointerId: 1 });
+            expect(store().selectedIds).toEqual(["a", "b"]);
+            expect(store().selectedId).toBeNull();
+
+            fireEvent.keyDown(svg, { key: "Delete" });
+            expect(store().shapes.map((shape) => shape.id)).toEqual(["c"]);
+            fireEvent.keyDown(svg, { key: "z", ctrlKey: true });
+            expect(store().shapes).toHaveLength(3);
+
+            // A click on nothing clears the selection.
+            store().selectShapes(["a", "c"]);
+            fireEvent.pointerDown(svg, { ...at(50, 60), button: 0, pointerId: 2 });
+            fireEvent.pointerUp(svg, { ...at(50, 60), button: 0, pointerId: 2 });
+            expect(store().selectedIds).toEqual([]);
+        });
+
+        it("adds and takes away with Shift, takes all with Ctrl+A, and moves them all together", () => {
+            const { svg, at } = setup();
+            fireEvent.pointerDown(shapeAt(svg, "a"), { ...at(12, 20), button: 0, pointerId: 1 });
+            fireEvent.pointerUp(svg, { ...at(12, 20), button: 0, pointerId: 1 });
+            fireEvent.pointerDown(shapeAt(svg, "c"), { ...at(42, 20), button: 0, pointerId: 1, shiftKey: true });
+            expect(store().selectedIds).toEqual(["a", "c"]);
+            fireEvent.pointerDown(shapeAt(svg, "a"), { ...at(12, 20), button: 0, pointerId: 1, shiftKey: true });
+            expect(store().selectedIds).toEqual(["c"]);
+
+            fireEvent.keyDown(svg, { key: "a", ctrlKey: true });
+            expect(store().selectedIds).toEqual(["a", "b", "c"]);
+
+            fireEvent.pointerDown(shapeAt(svg, "b"), { ...at(22, 20), button: 0, pointerId: 3 });
+            fireEvent.pointerMove(svg, { ...at(24, 22), pointerId: 3 });
+            fireEvent.pointerMove(svg, { ...at(27, 25), pointerId: 3 });
+            fireEvent.pointerUp(svg, { ...at(27, 25), button: 0, pointerId: 3 });
+            const starts = store().shapes.map((shape) => shape.kind === "line" && shape.points[0]);
+            expect(starts).toEqual([{ x: 15, y: 25 }, { x: 25, y: 25 }, { x: 45, y: 25 }]);
+            expect(store().past).toHaveLength(2);
+
+            // A click on one of them without moving picks out just that one.
+            fireEvent.pointerDown(shapeAt(svg, "b"), { ...at(27, 25), button: 0, pointerId: 4 });
+            fireEvent.pointerUp(svg, { ...at(27, 25), button: 0, pointerId: 4 });
+            expect(store().selectedIds).toEqual(["b"]);
+        });
     });
 
     describe("text tracing", () => {

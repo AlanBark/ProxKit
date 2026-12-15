@@ -184,6 +184,22 @@ export function shapePaths(shape: Shape): Point[][] {
     return shapeRings(shape).map((ring) => curvePath(ring, closed));
 }
 
+/**
+ * The shapes lying wholly inside the rectangle between two corners, curves
+ * and all - a box dragged round them selects them, and nothing it only clips.
+ */
+export function shapesInside(shapes: Shape[], a: Point, b: Point): string[] {
+    const [left, right] = [Math.min(a.x, b.x), Math.max(a.x, b.x)];
+    const [top, bottom] = [Math.min(a.y, b.y), Math.max(a.y, b.y)];
+    const inside = (p: Point) => p.x >= left && p.x <= right && p.y >= top && p.y <= bottom;
+    return shapes
+        .filter((shape) => {
+            const paths = shapePaths(shape);
+            return paths.some((path) => path.length > 0) && paths.every((path) => path.every(inside));
+        })
+        .map((shape) => shape.id);
+}
+
 /** How many of the shape's points are curve points, and how many points it has. */
 export function curveCount(shape: Shape): { curves: number; points: number } {
     let curves = 0;

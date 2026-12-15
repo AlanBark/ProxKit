@@ -3,11 +3,11 @@
 /// How text is found and traced.
 ///
 /// Sizes are relative - to a word's text height when cutting out its letters,
-/// to the letters' stroke width when tracing them - so the same settings suit
-/// a card's name and its rules text, and any image resolution.
+/// to the letters' stroke width or radius when tracing them - so the same
+/// settings suit a card's name and its rules text, at any image resolution.
 ///
 /// The sample card check in `card_text/mod.rs` takes overrides by name, to try
-/// other values without rebuilding: `margin=0.5,spur=1.2`.
+/// other values without rebuilding: `spur=1.8,corner=30`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     // Finding words.
@@ -39,26 +39,42 @@ pub struct Settings {
     /// Grey levels either side of the background's own that still count as
     /// background when splitting ink from it.
     pub background_spread: u8,
+    /// Letters with thinner strokes than this many pixels are cut out
+    /// enlarged - up to four times - so their centre lines come out finer.
+    pub target_stroke: f32,
 
-    // Tracing the letters, by stroke width.
-    /// Dead ends shorter than this off a junction are cut off.
+    // Cleaning up the thinned lines. "Radius" is the stroke's half-width
+    // where a line meets others; "width" the letters' usual stroke width.
+    /// A dead end whose tip is no further than this many radii from its
+    /// junction does not reach past the stroke's own edge: it is thinning
+    /// reaching into a corner, not a serif, and is cut off.
     pub spur: f32,
-    /// Pairs of prongs shorter than this splayed off a stroke's end - what
-    /// wedge serifs and square ends thin to - are cut off.
+    /// Pairs of prongs shorter than this many widths splayed off a stroke's
+    /// end are cut off. 0 keeps serifs; about 1.7 removes them.
     pub fork: f32,
-    /// Junctions closer than this are merged into one.
+    /// Junctions closer than this many widths are merged into one.
     pub merge: f32,
-    /// How far along a stroke to look to tell which way it is heading.
+    /// How far along a line to look, in widths, to tell which way it heads.
     pub reach: f32,
-    /// How far the line is smoothed, as the spread of the blur.
+    /// How much of each line nearest a junction, in radii there, is cut off
+    /// and rebuilt straight: thinning bends lines as they near a junction.
+    pub junction: f32,
+
+    // Shaping the strokes.
+    /// How far the line is smoothed, in widths - enough to iron out pixel
+    /// steps, not enough to round a corner.
     pub smoothing: f32,
-    /// How far the simplified stroke may stray from the traced one.
+    /// How far a curve may stray from the traced line, in widths.
     pub tolerance: f32,
+    /// Straight stretches shorter than this many widths are left to curves.
+    pub min_straight: f32,
 
     // Angles, in degrees.
-    /// Turns sharper than this are corners; gentler ones are curves.
+    /// A turn at least this sharp, made at a point, is a corner.
     pub corner: f32,
-    /// Strokes meeting at a junction within this of straight on are joined into one.
+    /// A stretch turning less than this over half a width is straight.
+    pub straight: f32,
+    /// Lines meeting at a junction within this of straight on are one stroke.
     pub straight_through: f32,
 }
 
@@ -74,13 +90,17 @@ impl Default for Settings {
             min_coverage: 0.03,
             max_hole: 0.002,
             background_spread: 8,
-            spur: 0.9,
-            fork: 1.7,
+            target_stroke: 14.0,
+            spur: 1.5,
+            fork: 0.0,
             merge: 0.75,
             reach: 1.5,
-            smoothing: 0.25,
-            tolerance: 0.12,
-            corner: 65.0,
+            junction: 1.5,
+            smoothing: 0.1,
+            tolerance: 0.04,
+            min_straight: 0.8,
+            corner: 35.0,
+            straight: 8.0,
             straight_through: 40.0,
         }
     }
@@ -113,13 +133,17 @@ impl Settings {
                     settings.background_spread = number.clamp(0.0, 255.0) as u8;
                     continue;
                 }
+                "target_stroke" => &mut settings.target_stroke,
                 "spur" => &mut settings.spur,
                 "fork" => &mut settings.fork,
                 "merge" => &mut settings.merge,
                 "reach" => &mut settings.reach,
+                "junction" => &mut settings.junction,
                 "smoothing" => &mut settings.smoothing,
                 "tolerance" => &mut settings.tolerance,
+                "min_straight" => &mut settings.min_straight,
                 "corner" => &mut settings.corner,
+                "straight" => &mut settings.straight,
                 "straight_through" => &mut settings.straight_through,
                 other => return Err(format!("There is no setting called \"{other}\"")),
             };

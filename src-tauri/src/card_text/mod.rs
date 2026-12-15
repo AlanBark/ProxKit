@@ -58,15 +58,13 @@ fn typical_height(words: &[Corners]) -> f32 {
 /// pixels. Empty if nothing in the box looks like letters. `typical_height`
 /// is the card's usual text height; see `mask::word_mask`.
 fn trace_word(image: &RgbImage, corners: &Corners, settings: &Settings, typical_height: f32) -> Vec<Stroke> {
-    let Some(word) = mask::word_mask(image, corners, settings, typical_height) else {
+    let Some(word) = mask::word_mask(image, corners, settings, typical_height, true) else {
         return Vec::new();
     };
-    let [left, top] = word.origin.map(|v| v as f32);
     let mut strokes = skeleton::strokes(&word.ink, word.stroke_width, settings);
     for stroke in &mut strokes {
         for point in &mut stroke.points {
-            point.x += left;
-            point.y += top;
+            [point.x, point.y] = word.to_image(point.x, point.y);
         }
     }
     strokes
@@ -81,7 +79,7 @@ pub fn trace_words(image: &RgbImage, words: &[Corners], settings: &Settings) -> 
 /// Whether a found word has enough letters in it to be worth tracing, rather
 /// than being a patch of frame or artwork texture the detector boxed.
 fn worth_tracing(image: &RgbImage, corners: &Corners, settings: &Settings, typical_height: f32) -> bool {
-    let Some(word) = mask::word_mask(image, corners, settings, typical_height) else {
+    let Some(word) = mask::word_mask(image, corners, settings, typical_height, false) else {
         return false;
     };
     let shape = mask::WordBox::from_corners(corners);
@@ -153,9 +151,11 @@ mod tests {
     /// cargo test --lib check_sample_cards -- --ignored --nocapture
     /// ```
     ///
-    /// Each card gets `<name>.png`, faded, with the strokes traced in magenta
-    /// and each word's box: cyan if it traced, red if it was not worth tracing
-    /// (see `Settings::min_coverage`), yellow if it was set aside as a speck. The editor never shows red or
+    /// Each card gets `<name>.png`, faded, with the strokes traced in magenta -
+    /// curved as the editor curves them, squares at corner points and blue dots
+    /// at curve points - and each word's box: cyan if it traced, red if it was
+    /// not worth tracing (see `Settings::min_coverage`), yellow if it was set
+    /// aside as a speck. `<name>.json` has the strokes' points. The editor never shows red or
     /// yellow words, nor ones whose middle is in the bleed. Each red word gets
     /// `<name>.word<N>.png` too: the image, what the split took for ink, and
     /// the letters kept from that. A run prints a line per card.
@@ -195,6 +195,54 @@ mod tests {
         }
     }
 
+    /// A stroke as the editor draws it, in short straight pieces: a cubic
+    /// through each pair of points, curving through curve points and leaving
+    /// corners a third of the way towards the next point, as the editor does.
+    fn editor_curve(stroke: &Stroke) -> Vec<[[f32; 2]; 2]> {
+        let points: Vec<[f32; 2]> = stroke.points.iter().map(|p| [p.x, p.y]).collect();
+        let n = points.len();
+        let at = |i: i64| -> Option<usize> {
+            if stroke.closed {
+                Some(i.rem_euclid(n as i64) as usize)
+            } else {
+                (0..n as i64).contains(&i).then_some(i as usize)
+            }
+        };
+        let spans = if stroke.closed { n } else { n.saturating_sub(1) };
+        let mut pieces = Vec::new();
+        for i in 0..spans {
+            let (a, b) = (i, (i + 1) % n);
+            let (p, q) = (points[a], points[b]);
+            let third = |from: [f32; 2], to: [f32; 2]| [from[0] + (to[0] - from[0]) / 3.0, from[1] + (to[1] - from[1]) / 3.0];
+            let control = |at_point: usize, previous: Option<usize>, next: Option<usize>, towards: [f32; 2]| -> [f32; 2] {
+                let here = points[at_point];
+                match (stroke.points[at_point].smooth, previous, next) {
+                    (true, Some(before), Some(after)) => {
+                        let (before, after) = (points[before], points[after]);
+                        let tangent = [(after[0] - before[0]) / 6.0, (after[1] - before[1]) / 6.0];
+                        let sign = if towards == after { 1.0 } else { -1.0 };
+                        [here[0] + sign * tangent[0], here[1] + sign * tangent[1]]
+                    }
+                    _ => third(here, towards),
+                }
+            };
+            let c1 = control(a, at(a as i64 - 1), at(a as i64 + 1), q);
+            let c2 = control(b, at(b as i64 - 1), at(b as i64 + 1), p);
+            let mut previous = p;
+            for step in 1..=24 {
+                let t = step as f32 / 24.0;
+                let u = 1.0 - t;
+                let point = [
+                    u * u * u * p[0] + 3.0 * u * u * t * c1[0] + 3.0 * u * t * t * c2[0] + t * t * t * q[0],
+                    u * u * u * p[1] + 3.0 * u * u * t * c1[1] + 3.0 * u * t * t * c2[1] + t * t * t * q[1],
+                ];
+                pieces.push([previous, point]);
+                previous = point;
+            }
+        }
+        pieces
+    }
+
     fn check_card(card: &Path, out: &Path, settings: &Settings) {
         let name = card.file_stem().unwrap().to_string_lossy().into_owned();
         let image = match image::open(card) {
@@ -223,7 +271,7 @@ mod tests {
             let [r, g, b] = image.get_pixel(x, y).0;
             Rgb([r / 3 + 160, g / 3 + 160, b / 3 + 160])
         });
-        let thickness = (image.width() / 1000).max(1) as i64 + 1;
+        let thickness = 2;
         let mut line = |a: [f32; 2], b: [f32; 2], colour: Rgb<u8>| {
             let steps = ((b[0] - a[0]).abs().max((b[1] - a[1]).abs()) as usize).max(1);
             for step in 0..=steps {
@@ -253,31 +301,55 @@ mod tests {
         }
         for strokes in &traced {
             for stroke in strokes {
-                let points: Vec<[f32; 2]> = stroke.points.iter().map(|p| [p.x, p.y]).collect();
-                for pair in points.windows(2) {
-                    line(pair[0], pair[1], Rgb([230, 0, 120]));
+                for segment in editor_curve(stroke) {
+                    line(segment[0], segment[1], Rgb([230, 0, 120]));
                 }
-                if stroke.closed && points.len() > 2 {
-                    line(points[points.len() - 1], points[0], Rgb([230, 0, 120]));
+            }
+        }
+        // The points: squares for corners, dots for curve points.
+        for point in traced.iter().flatten().flat_map(|stroke| &stroke.points) {
+            let [x, y] = [point.x, point.y];
+            if point.smooth {
+                line([x - 1.0, y], [x + 1.0, y], Rgb([0, 110, 255]));
+            } else {
+                let r = 3.0;
+                for (a, b) in [([-r, -r], [r, -r]), ([r, -r], [r, r]), ([r, r], [-r, r]), ([-r, r], [-r, -r])] {
+                    line([x + a[0], y + a[1]], [x + b[0], y + b[1]], Rgb([20, 20, 20]));
                 }
             }
         }
         drawing.save(out.join(format!("{name}.png"))).expect("save drawing");
+        // The strokes themselves, for drawing up close elsewhere.
+        let strokes_json: Vec<serde_json::Value> = traced
+            .iter()
+            .flatten()
+            .map(|stroke| {
+                serde_json::json!({
+                    "closed": stroke.closed,
+                    "points": stroke.points.iter().map(|p| serde_json::json!([p.x, p.y, p.smooth])).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        std::fs::write(out.join(format!("{name}.json")), serde_json::to_string(&strokes_json).unwrap()).expect("save strokes");
 
         for &index in &empty {
             let [[left, top], _, [right, bottom], _] = words[index];
             println!("  word {index}: ({left:.0}, {top:.0}) to ({right:.0}, {bottom:.0})");
-            let Some(mask) = mask::word_mask(&image, &words[index], settings, typical_height(&words)) else {
+            let Some(mask) = mask::word_mask(&image, &words[index], settings, typical_height(&words), true) else {
                 println!("  word {index}: too small to cut out");
                 continue;
             };
-            let [left, top] = mask.origin;
             let (width, height) = (mask.ink.width as u32, mask.ink.height as u32);
             let scale = (160 / height.max(1)).max(1);
             let panel = |x: u32, y: u32, which: usize| -> Rgb<u8> {
                 let (sx, sy) = ((x / scale) as i64, (y / scale) as i64);
                 match which {
-                    0 => *image.get_pixel(left as u32 + sx as u32, top as u32 + sy as u32),
+                    0 => {
+                        let [ix, iy] = mask.to_image(sx as f32 + 0.5, sy as f32 + 0.5);
+                        let ix = (ix as u32).min(image.width() - 1);
+                        let iy = (iy as u32).min(image.height() - 1);
+                        *image.get_pixel(ix, iy)
+                    }
                     1 if mask.candidates.get(sx, sy) => Rgb([0, 0, 0]),
                     2 if mask.ink.get(sx, sy) => Rgb([0, 0, 0]),
                     _ => Rgb([255, 255, 255]),
@@ -294,3 +366,4 @@ mod tests {
         }
     }
 }
+

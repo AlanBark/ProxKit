@@ -65,6 +65,27 @@ describe("card art history", () => {
         store().select("a");
         store().undo();
         expect(store().selectedId).toBeNull();
+        expect(store().selectedIds).toEqual([]);
+    });
+
+    it("selects several shapes, with the one-shape selection only when there is one", () => {
+        add(line("a"));
+        add(line("b"));
+        add(line("c"));
+        store().selectShapes(["a", "b"]);
+        expect(store().selectedIds).toEqual(["a", "b"]);
+        expect(store().selectedId).toBeNull();
+
+        store().selectShapes(["b"], "toggle");
+        expect(store().selectedIds).toEqual(["a"]);
+        expect(store().selectedId).toBe("a");
+        store().selectShapes(["c"], "add");
+        expect(store().selectedIds).toEqual(["a", "c"]);
+
+        // Removing one keeps the rest selected.
+        store().commit((list) => list.filter((shape) => shape.id !== "c"));
+        expect(store().selectedIds).toEqual(["a"]);
+        expect(store().selectedId).toBe("a");
     });
 
     it("starts a loaded project with no history", () => {

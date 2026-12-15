@@ -82,4 +82,28 @@ describe("CardArtSidebar", () => {
         fireEvent.click(screen.getByLabelText("Hide Frame"));
         expect(store().shapes[0].hidden).toBe(true);
     });
+
+    it("shows how many shapes are selected and deletes them together", () => {
+        const second: AreaShape = { ...frame, id: "inner", name: "Inner" };
+        act(() => {
+            store().commit((list) => [...list, second]);
+            store().selectShapes(["frame", "inner"]);
+        });
+        renderSidebar();
+        expect(screen.getByText("2 shapes selected")).toBeTruthy();
+        expect(screen.queryByText("Line spacing")).toBeNull();
+        fireEvent.click(screen.getByText("Delete 2"));
+        expect(store().shapes).toEqual([]);
+        expect(store().selectedIds).toEqual([]);
+    });
+
+    it("adds to the selection with Shift-click in the list", () => {
+        const second: AreaShape = { ...frame, id: "inner", name: "Inner" };
+        act(() => store().commit((list) => [...list, second]));
+        renderSidebar();
+        fireEvent.click(screen.getByText("Inner"), { shiftKey: true });
+        expect(store().selectedIds).toEqual(["frame", "inner"]);
+        fireEvent.click(screen.getByText("Inner"));
+        expect(store().selectedIds).toEqual(["inner"]);
+    });
 });

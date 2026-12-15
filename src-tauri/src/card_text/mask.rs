@@ -66,7 +66,7 @@ pub fn otsu_threshold(levels: impl Iterator<Item = u8>) -> u8 {
     let sum_all: f64 = histogram.iter().enumerate().map(|(i, &n)| i as f64 * n as f64).sum();
 
     let (mut dark_count, mut dark_sum) = (0f64, 0f64);
-    let (mut best, mut threshold) = (-1f64, 127u8);
+    let (mut best, mut first, mut last) = (-1f64, 127usize, 127usize);
     for (level, &count) in histogram.iter().enumerate() {
         dark_count += count as f64;
         dark_sum += level as f64 * count as f64;
@@ -79,12 +79,17 @@ pub fn otsu_threshold(levels: impl Iterator<Item = u8>) -> u8 {
         }
         let gap = dark_sum / dark_count - (sum_all - dark_sum) / light_count;
         let between = dark_count * light_count * gap * gap;
-        if between > best {
+        if between > best * (1.0 + 1e-9) {
             best = between;
-            threshold = level as u8;
+            first = level;
+            last = level;
+        } else if between >= best * (1.0 - 1e-9) {
+            last = level;
         }
     }
-    threshold
+    // Levels no pixel has split the groups equally well; the middle of them is
+    // halfway between the groups, where a stroke's edge is.
+    ((first + last) / 2) as u8
 }
 
 /// One connected patch of same-valued pixels.
@@ -216,9 +221,19 @@ pub struct WordMask {
     #[cfg_attr(not(test), allow(dead_code))]
     pub candidates: Bitmap,
     /// Where the bitmap's top-left corner is in the card image.
-    pub origin: [usize; 2],
-    /// Typical width of the letters' strokes, in pixels.
+    pub origin: [f32; 2],
+    /// Bitmap pixels to an image pixel. Small text is cut out enlarged, so
+    /// its centre lines can be found more finely than the image's pixels.
+    pub scale: f32,
+    /// Typical width of the letters' strokes, in bitmap pixels.
     pub stroke_width: f32,
+}
+
+impl WordMask {
+    /// Where a point in the bitmap is in the card image.
+    pub fn to_image(&self, x: f32, y: f32) -> [f32; 2] {
+        [self.origin[0] + x / self.scale, self.origin[1] + y / self.scale]
+    }
 }
 
 fn luma(pixel: &image::Rgb<u8>) -> u8 {
@@ -296,7 +311,42 @@ fn ink_level(inside: &[u8], around: &mut [u8], spread: u8, wide: bool) -> (bool,
 /// height - when the box is shorter, so a dash or a bullet, whose box can be
 /// smaller than the mark itself, is not mistaken for a line running off.
 /// Such a box also gets some slack round it for where its mark's middle is.
-pub fn word_mask(image: &RgbImage, corners: &Corners, settings: &Settings, typical_height: f32) -> Option<WordMask> {
+///
+/// With `enlarge`, letters whose strokes are thinner than
+/// `settings.target_stroke` are cut out again at a larger scale, the image
+/// read between its pixels, so their centre lines come out finer.
+pub fn word_mask(
+    image: &RgbImage,
+    corners: &Corners,
+    settings: &Settings,
+    typical_height: f32,
+    enlarge: bool,
+) -> Option<WordMask> {
+    let plain = cut_out(image, corners, settings, typical_height, 1.0, None)?;
+    if !enlarge || plain.mask.stroke_width <= 0.0 {
+        return Some(plain.mask);
+    }
+    let scale = (settings.target_stroke / plain.mask.stroke_width).clamp(1.0, 4.0);
+    if scale < 1.25 {
+        return Some(plain.mask);
+    }
+    cut_out(image, corners, settings, typical_height, scale, Some(plain.split)).map(|cut| cut.mask)
+}
+
+struct CutOut {
+    mask: WordMask,
+    /// Whether the letters are dark, and the grey level splitting them from the background.
+    split: (bool, u8),
+}
+
+fn cut_out(
+    image: &RgbImage,
+    corners: &Corners,
+    settings: &Settings,
+    typical_height: f32,
+    scale: f32,
+    split: Option<(bool, u8)>,
+) -> Option<CutOut> {
     let word = WordBox::from_corners(corners);
     let height = word.text_height();
     if height < 4.0 || word.half_width < 1.0 {
@@ -318,40 +368,61 @@ pub fn word_mask(image: &RgbImage, corners: &Corners, settings: &Settings, typic
     if right <= left || bottom <= top {
         return None;
     }
-    let (width, rows) = (right - left, bottom - top);
+    let (columns, rows) = (right - left, bottom - top);
     let level = |x: usize, y: usize| luma(image.get_pixel((left + x) as u32, (top + y) as u32));
-    let centre_of = |x: usize, y: usize| [(left + x) as f32 + 0.5, (top + y) as f32 + 0.5];
+    let pixel_centre = |x: usize, y: usize| [(left + x) as f32 + 0.5, (top + y) as f32 + 0.5];
 
-    let pixels = || (0..rows).flat_map(|y| (0..width).map(move |x| (x, y)));
-    let inside: Vec<u8> = pixels()
-        .filter(|&(x, y)| word.contains(centre_of(x, y), 0.0))
-        .map(|(x, y)| level(x, y))
-        .collect();
-    // Clear of the box by a little, for the letters' anti-aliased edges.
-    let clearance = (0.1 * height).max(1.0);
-    let ring = (settings.ring * height).max(clearance + 2.0);
-    let mut around: Vec<u8> = pixels()
-        .filter(|&(x, y)| !word.contains(centre_of(x, y), clearance) && word.contains(centre_of(x, y), ring))
-        .map(|(x, y)| level(x, y))
-        .collect();
-    let wide = word.half_width > 2.0 * word.half_height;
-    let (dark_text, threshold) = ink_level(&inside, &mut around, settings.background_spread, wide);
+    let (dark_text, threshold) = split.unwrap_or_else(|| {
+        let pixels = || (0..rows).flat_map(|y| (0..columns).map(move |x| (x, y)));
+        let inside: Vec<u8> = pixels()
+            .filter(|&(x, y)| word.contains(pixel_centre(x, y), 0.0))
+            .map(|(x, y)| level(x, y))
+            .collect();
+        // Clear of the box by a little, for the letters' anti-aliased edges.
+        let clearance = (0.1 * height).max(1.0);
+        let ring = (settings.ring * height).max(clearance + 2.0);
+        let mut around: Vec<u8> = pixels()
+            .filter(|&(x, y)| {
+                let centre = pixel_centre(x, y);
+                !word.contains(centre, clearance) && word.contains(centre, ring)
+            })
+            .map(|(x, y)| level(x, y))
+            .collect();
+        let wide = word.half_width > 2.0 * word.half_height;
+        ink_level(&inside, &mut around, settings.background_spread, wide)
+    });
 
-    let mut candidates = Bitmap::new(width, rows);
-    for y in 0..rows {
+    // The grey level at a point in the image, read between pixel centres.
+    let level_at = |[x, y]: [f32; 2]| -> f32 {
+        let fx = (x - 0.5 - left as f32).clamp(0.0, (columns - 1) as f32);
+        let fy = (y - 0.5 - top as f32).clamp(0.0, (rows - 1) as f32);
+        let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
+        let (x1, y1) = ((x0 + 1).min(columns - 1), (y0 + 1).min(rows - 1));
+        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+        let row = |y: usize| level(x0, y) as f32 * (1.0 - tx) + level(x1, y) as f32 * tx;
+        row(y0) * (1.0 - ty) + row(y1) * ty
+    };
+
+    let width = ((columns as f32) * scale).round().max(1.0) as usize;
+    let height_px = ((rows as f32) * scale).round().max(1.0) as usize;
+    let centre_of = |x: usize, y: usize| [left as f32 + (x as f32 + 0.5) / scale, top as f32 + (y as f32 + 0.5) / scale];
+    let mut candidates = Bitmap::new(width, height_px);
+    for y in 0..height_px {
         for x in 0..width {
-            if word.contains(centre_of(x, y), margin) && (level(x, y) <= threshold) == dark_text {
+            let centre = centre_of(x, y);
+            if word.contains(centre, margin) && (level_at(centre) <= threshold as f32) == dark_text {
                 candidates.set(x, y, true);
             }
         }
     }
 
     // Too small to be a full stop at this size: specks of texture or JPEG noise.
-    let min_area = (settings.min_ink * height * height).max(4.0) as usize;
-    let mut ink = Bitmap::new(width, rows);
+    let area = scale * scale;
+    let min_area = ((settings.min_ink * height * height).max(4.0) * area) as usize;
+    let mut ink = Bitmap::new(width, height_px);
     for patch in components(&candidates, true) {
         let [cx, cy] = patch.centre();
-        let middle = [left as f32 + cx, top as f32 + cy];
+        let middle = [left as f32 + cx / scale, top as f32 + cy / scale];
         let reaches_margin = patch
             .pixels
             .iter()
@@ -364,9 +435,9 @@ pub fn word_mask(image: &RgbImage, corners: &Corners, settings: &Settings, typic
     }
 
     // Fill pinholes, which would otherwise thin into tiny loops.
-    let max_hole = (settings.max_hole * height * height).max(2.0) as usize;
+    let max_hole = ((settings.max_hole * height * height).max(2.0) * area) as usize;
     for hole in components(&ink, false) {
-        let open = hole.pixels.iter().any(|&(x, y)| x == 0 || y == 0 || x + 1 == width || y + 1 == rows);
+        let open = hole.pixels.iter().any(|&(x, y)| x == 0 || y == 0 || x + 1 == width || y + 1 == height_px);
         if !open && hole.pixels.len() <= max_hole {
             for &(x, y) in &hole.pixels {
                 ink.set(x, y, true);
@@ -375,7 +446,10 @@ pub fn word_mask(image: &RgbImage, corners: &Corners, settings: &Settings, typic
     }
 
     let stroke_width = stroke_width(&ink);
-    Some(WordMask { ink, candidates, origin: [left, top], stroke_width })
+    Some(CutOut {
+        mask: WordMask { ink, candidates, origin: [left as f32, top as f32], scale, stroke_width },
+        split: (dark_text, threshold),
+    })
 }
 
 /// The usual width of the strokes: a stroke's area is about its length times
@@ -406,6 +480,12 @@ mod tests {
         let levels = [20u8; 50].into_iter().chain([30u8; 50]).chain([200u8; 80]).chain([220u8; 20]);
         let threshold = otsu_threshold(levels);
         assert!((30..200).contains(&threshold), "{threshold}");
+    }
+
+    #[test]
+    fn otsu_splits_two_clean_levels_halfway_between_them() {
+        let levels = [20u8; 60].into_iter().chain([230u8; 140]);
+        assert_eq!(otsu_threshold(levels), 124);
     }
 
     #[test]
@@ -456,8 +536,8 @@ mod tests {
 
     #[test]
     fn picks_out_dark_letters_on_a_light_box_and_leaves_the_next_word_out() {
-        let mask = word_mask(&card(120, 80, 230, 20, letter_and_neighbour), &WORD, &Settings::default(), 0.0).unwrap();
-        let ink: Vec<_> = mask.ink.ink().map(|(x, y)| (x + mask.origin[0], y + mask.origin[1])).collect();
+        let mask = word_mask(&card(120, 80, 230, 20, letter_and_neighbour), &WORD, &Settings::default(), 0.0, false).unwrap();
+        let ink: Vec<_> = mask.ink.ink().map(|(x, y)| (x + mask.origin[0] as usize, y + mask.origin[1] as usize)).collect();
         assert_eq!(ink.len(), 6 * 30);
         assert!(ink.iter().all(|&(x, _)| (40..46).contains(&x)));
         assert!((mask.stroke_width - 6.0).abs() < 1.5, "{}", mask.stroke_width);
@@ -465,8 +545,8 @@ mod tests {
 
     #[test]
     fn picks_out_light_letters_on_a_dark_box_the_same_way() {
-        let dark = word_mask(&card(120, 80, 230, 20, letter_and_neighbour), &WORD, &Settings::default(), 0.0).unwrap();
-        let light = word_mask(&card(120, 80, 25, 240, letter_and_neighbour), &WORD, &Settings::default(), 0.0).unwrap();
+        let dark = word_mask(&card(120, 80, 230, 20, letter_and_neighbour), &WORD, &Settings::default(), 0.0, false).unwrap();
+        let light = word_mask(&card(120, 80, 25, 240, letter_and_neighbour), &WORD, &Settings::default(), 0.0, false).unwrap();
         assert_eq!(dark.ink, light.ink);
     }
 
@@ -483,8 +563,8 @@ mod tests {
             };
             Rgb([level, level, level])
         });
-        let mask = word_mask(&image, &WORD, &Settings::default(), 0.0).unwrap();
-        let plain = word_mask(&card(120, 80, 90, 240, letter_and_neighbour), &WORD, &Settings::default(), 0.0).unwrap();
+        let mask = word_mask(&image, &WORD, &Settings::default(), 0.0, false).unwrap();
+        let plain = word_mask(&card(120, 80, 90, 240, letter_and_neighbour), &WORD, &Settings::default(), 0.0, false).unwrap();
         assert_eq!(mask.ink, plain.ink);
     }
 
@@ -495,7 +575,7 @@ mod tests {
             (30..70).contains(&x) && ((20..26).contains(&y) || (44..51).contains(&y) || (30..36).contains(&x) && (20..51).contains(&y))
         };
         let hugging: Corners = [[30.0, 20.0], [70.0, 20.0], [70.0, 50.0], [30.0, 50.0]];
-        let mask = word_mask(&card(120, 80, 210, 20, e), &hugging, &Settings::default(), 0.0).unwrap();
+        let mask = word_mask(&card(120, 80, 210, 20, e), &hugging, &Settings::default(), 0.0, false).unwrap();
         let ink: Vec<_> = mask.ink.ink().map(|(x, y)| (x as u32 + mask.origin[0] as u32, y as u32 + mask.origin[1] as u32)).collect();
         assert!(!ink.is_empty());
         assert!(ink.iter().all(|&(x, y)| e(x, y)), "ink off the letter");
@@ -517,8 +597,8 @@ mod tests {
             Rgb([level, level, level])
         });
         let word: Corners = [[10.0, 15.0], [110.0, 15.0], [110.0, 55.0], [10.0, 55.0]];
-        let mask = word_mask(&image, &word, &Settings::default(), 0.0).unwrap();
-        let ink: Vec<_> = mask.ink.ink().map(|(x, y)| (x + mask.origin[0], y + mask.origin[1])).collect();
+        let mask = word_mask(&image, &word, &Settings::default(), 0.0, false).unwrap();
+        let ink: Vec<_> = mask.ink.ink().map(|(x, y)| (x + mask.origin[0] as usize, y + mask.origin[1] as usize)).collect();
         assert_eq!(ink.len(), 6 * 30);
         assert!(ink.iter().all(|&(x, y)| (40..46).contains(&x) && (20..50).contains(&y)));
     }
@@ -527,7 +607,7 @@ mod tests {
     fn finds_a_symbol_that_fills_most_of_its_box() {
         let disc = |x: u32, y: u32| ((x as f32 - 59.5).powi(2) + (y as f32 - 34.5).powi(2)).sqrt() <= 14.0;
         let tight: Corners = [[45.0, 20.0], [74.0, 20.0], [74.0, 49.0], [45.0, 49.0]];
-        let mask = word_mask(&card(120, 80, 225, 20, disc), &tight, &Settings::default(), 0.0).unwrap();
+        let mask = word_mask(&card(120, 80, 225, 20, disc), &tight, &Settings::default(), 0.0, false).unwrap();
         let ink: Vec<_> = mask.ink.ink().map(|(x, y)| (x as u32 + mask.origin[0] as u32, y as u32 + mask.origin[1] as u32)).collect();
         assert!(!ink.is_empty());
         assert!(ink.iter().all(|&(x, y)| disc(x, y)));
@@ -539,15 +619,31 @@ mod tests {
         // The detector's box stops short of both ends of the dash.
         let short: Corners = [[28.0, 38.0], [72.0, 38.0], [72.0, 46.0], [28.0, 46.0]];
         let image = card(120, 80, 210, 20, dash);
-        let alone = word_mask(&image, &short, &Settings::default(), 0.0).unwrap();
+        let alone = word_mask(&image, &short, &Settings::default(), 0.0, false).unwrap();
         assert_eq!(alone.ink.ink().count(), 0);
-        let on_a_card = word_mask(&image, &short, &Settings::default(), 40.0).unwrap();
+        let on_a_card = word_mask(&image, &short, &Settings::default(), 40.0, false).unwrap();
         assert_eq!(on_a_card.ink.ink().count(), 60 * 4);
 
         // Nor lost when the box sits a little above the dash.
         let high: Corners = [[28.0, 32.0], [72.0, 32.0], [72.0, 41.0], [28.0, 41.0]];
-        let above = word_mask(&image, &high, &Settings::default(), 40.0).unwrap();
+        let above = word_mask(&image, &high, &Settings::default(), 40.0, false).unwrap();
         assert_eq!(above.ink.ink().count(), 60 * 4);
+    }
+
+    #[test]
+    fn thin_letters_are_cut_out_enlarged_and_map_back_onto_the_image() {
+        let thin_i = |x: u32, y: u32| (40..43).contains(&x) && (20..50).contains(&y);
+        let mask = word_mask(&card(120, 80, 230, 20, thin_i), &WORD, &Settings::default(), 0.0, true).unwrap();
+        assert_eq!(mask.scale, 4.0);
+        assert!((mask.stroke_width - 12.0).abs() < 1.5, "{}", mask.stroke_width);
+        let mut corners = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (x, y) in mask.ink.ink() {
+            let [ix, iy] = mask.to_image(x as f32 + 0.5, y as f32 + 0.5);
+            corners = (corners.0.min(ix), corners.1.min(iy), corners.2.max(ix), corners.3.max(iy));
+        }
+        // The letter's pixels run from 40 to 43 across and 20 to 50 down.
+        assert!((corners.0 - 40.0).abs() < 0.5 && (corners.2 - 43.0).abs() < 0.5, "{corners:?}");
+        assert!((corners.1 - 20.0).abs() < 0.5 && (corners.3 - 50.0).abs() < 0.5, "{corners:?}");
     }
 
     #[test]
@@ -557,8 +653,8 @@ mod tests {
             letter_and_neighbour(x, y) || ((0..120).contains(&x) && (58..60).contains(&y))
         });
         let clipped: Corners = [[10.0, 15.0], [44.0, 15.0], [44.0, 55.0], [10.0, 55.0]];
-        let mask = word_mask(&image, &clipped, &Settings::default(), 0.0).unwrap();
-        let ink: Vec<_> = mask.ink.ink().map(|(x, y)| (x + mask.origin[0], y + mask.origin[1])).collect();
+        let mask = word_mask(&image, &clipped, &Settings::default(), 0.0, false).unwrap();
+        let ink: Vec<_> = mask.ink.ink().map(|(x, y)| (x + mask.origin[0] as usize, y + mask.origin[1] as usize)).collect();
         assert_eq!(ink.len(), 6 * 30);
         assert!(ink.iter().all(|&(_, y)| y < 50));
     }

@@ -15,7 +15,7 @@ import { TextReviewBar, TextWordsLayer } from "./TextReview";
 import { Tip } from "./Tip";
 import {
     addHole, curveCount, curvePath, distance, insertVertex, isClosed, isValidVertex, moveVertex,
-    nearestSegment, removeVertex, roundPoint, setVertexSmooth, shapePaths, shapeRings, translateShape,
+    nearestSegment, removeVertex, roundPoint, setVertexSmooth, shapePaths, shapeRings, shapesInside, translateShape,
     withSmooth,
 } from "../../utils/cardArt/geometry";
 import { areaFillPaths } from "../../utils/cardArt/patterns";
@@ -79,15 +79,19 @@ type Drag =
     | {
         kind: "move";
         pointerId: number;
-        shape: Shape;
+        /** The shapes being moved, as they were - all those selected, when one of them was grabbed. */
+        shapes: Shape[];
+        /** The shape grabbed: a click on it without moving selects just it. */
+        grabbed: string;
         startPoint: Point;
         startX: number;
         startY: number;
         moved: boolean;
     }
     | {
-        /** Dragging out a box to select the found words inside it. */
+        /** Dragging out a box to select the shapes, or found words, inside it. */
         kind: "marquee";
+        of: "shapes" | "words";
         pointerId: number;
         startPoint: Point;
         startX: number;
@@ -181,6 +185,25 @@ function adjustedLayers(shapes: Shape[]): AdjustedLayer[] {
 
 /** Elements whose keys belong to them, not to the canvas. */
 const OWNS_KEYS = "input, textarea, select, [contenteditable='true'], [role='dialog'], [role='listbox'], [role='menu']";
+
+/** The box being dragged out to select the shapes inside it. */
+function SelectionBox({ corners: [a, b] }: { corners: [Point, Point] }) {
+    return (
+        <rect
+            x={Math.min(a.x, b.x)}
+            y={Math.min(a.y, b.y)}
+            width={Math.abs(b.x - a.x)}
+            height={Math.abs(b.y - a.y)}
+            fill={HANDLE_STROKE}
+            fillOpacity={0.08}
+            stroke={HANDLE_STROKE}
+            strokeWidth={1}
+            strokeDasharray="4 3"
+            vectorEffect="non-scaling-stroke"
+            pointerEvents="none"
+        />
+    );
+}
 
 /**
  * One shape as it will be drawn: fill and outline at pen width, plus a faint
@@ -564,10 +587,12 @@ export function CardArtCanvas() {
     const bleed = useCardArtStore((s) => s.bleed);
     const shapes = useCardArtStore((s) => s.shapes);
     const selectedId = useCardArtStore((s) => s.selectedId);
+    const selectedIds = useCardArtStore((s) => s.selectedIds);
     const tool = useCardArtStore((s) => s.tool);
     const canUndo = useCardArtStore((s) => s.past.length > 0 || s.editStart !== null);
     const canRedo = useCardArtStore((s) => s.future.length > 0);
     const select = useCardArtStore((s) => s.select);
+    const selectShapes = useCardArtStore((s) => s.selectShapes);
     const setTool = useCardArtStore((s) => s.setTool);
     const commit = useCardArtStore((s) => s.commit);
     const preview = useCardArtStore((s) => s.preview);
@@ -605,6 +630,7 @@ export function CardArtCanvas() {
     });
 
     const selected = shapes.find((shape) => shape.id === selectedId) ?? null;
+    const chosen = useMemo(() => new Set(selectedIds), [selectedIds]);
     const holeTarget = selected?.kind === "area" ? selected : null;
     const hasHoleTarget = !!holeTarget;
     const drawing = tool === "area" || tool === "line" || (tool === "hole" && hasHoleTarget);
@@ -761,9 +787,8 @@ export function CardArtCanvas() {
     };
 
     const deleteSelection = () => {
-        if (!selected) return;
-        const targetId = selected.id;
-        if (activeVertex) {
+        if (selected && activeVertex) {
+            const targetId = selected.id;
             const result = removeVertex(selected, activeVertex);
             commit((list) => (result
                 ? list.map((shape) => (shape.id === targetId ? result : shape))
@@ -771,7 +796,9 @@ export function CardArtCanvas() {
             setVertex(null);
             return;
         }
-        commit((list) => list.filter((shape) => shape.id !== targetId));
+        if (selectedIds.length === 0) return;
+        const gone = new Set(selectedIds);
+        commit((list) => list.filter((shape) => !gone.has(shape.id)));
         select(null);
     };
 
@@ -806,10 +833,11 @@ export function CardArtCanvas() {
                 redoStep();
                 return;
             }
-            if (mod && key.toLowerCase() === "a" && tool === "text") {
+            if (mod && key.toLowerCase() === "a" && (tool === "text" || tool === "select")) {
                 if (!onCanvas) return;
                 event.preventDefault();
-                selectAllWords();
+                if (tool === "text") selectAllWords();
+                else selectShapes(shapes.filter((shape) => !shape.hidden).map((shape) => shape.id));
                 return;
             }
             if (mod || event.altKey) return;
@@ -939,6 +967,7 @@ export function CardArtCanvas() {
             }
             dragRef.current = {
                 kind: "marquee",
+                of: "words",
                 pointerId: event.pointerId,
                 startPoint: point,
                 startX: event.clientX,
@@ -991,13 +1020,24 @@ export function CardArtCanvas() {
 
         const shapeId = target?.getAttribute("data-shape");
         const shape = shapeId ? shapes.find((s) => s.id === shapeId) : undefined;
+        const adding = event.shiftKey || event.ctrlKey || event.metaKey;
         if (shape) {
-            if (shape.id !== selectedId) setVertex(null);
-            select(shape.id);
+            if (adding) {
+                setVertex(null);
+                selectShapes([shape.id], "toggle");
+                return;
+            }
+            // Grabbing one of the selected shapes moves them all.
+            const alreadySelected = chosen.has(shape.id);
+            if (!alreadySelected) {
+                setVertex(null);
+                select(shape.id);
+            }
             dragRef.current = {
                 kind: "move",
                 pointerId: event.pointerId,
-                shape,
+                shapes: alreadySelected ? shapes.filter((s) => chosen.has(s.id)) : [shape],
+                grabbed: shape.id,
                 startPoint: point,
                 startX: event.clientX,
                 startY: event.clientY,
@@ -1007,8 +1047,19 @@ export function CardArtCanvas() {
             return;
         }
 
-        select(null);
+        // On nothing: drag out a box to select the shapes inside it, or click to clear.
         setVertex(null);
+        dragRef.current = {
+            kind: "marquee",
+            of: "shapes",
+            pointerId: event.pointerId,
+            startPoint: point,
+            startX: event.clientX,
+            startY: event.clientY,
+            adding,
+            moved: false,
+        };
+        capture(event);
     };
 
     const handlePointerMove = (event: ReactPointerEvent<SVGSVGElement>) => {
@@ -1049,9 +1100,9 @@ export function CardArtCanvas() {
             drag.moved = true;
             const dx = point.x - drag.startPoint.x;
             const dy = point.y - drag.startPoint.y;
-            // Always from the shape as it was, so rounding never accumulates.
-            const moved = translateShape(drag.shape, dx, dy);
-            preview((list) => list.map((shape) => (shape.id === drag.shape.id ? moved : shape)));
+            // Always from the shapes as they were, so rounding never accumulates.
+            const moved = new Map(drag.shapes.map((shape) => [shape.id, translateShape(shape, dx, dy)]));
+            preview((list) => list.map((shape) => moved.get(shape.id) ?? shape));
         }
     };
 
@@ -1067,15 +1118,23 @@ export function CardArtCanvas() {
         } else if (drag.kind === "marquee") {
             setMarquee(null);
             const point = toCard(event);
-            if (drag.moved && point && reviewSize) {
-                const inside = wordsInRect(words, reviewSize, bleed, drag.startPoint, point);
-                selectWords(inside, drag.adding ? "add" : "replace");
+            const mode = drag.adding ? "add" : "replace";
+            if (drag.of === "words") {
+                if (drag.moved && point && reviewSize) {
+                    selectWords(wordsInRect(words, reviewSize, bleed, drag.startPoint, point), mode);
+                } else if (!drag.adding) {
+                    // A click on nothing clears the selection.
+                    selectWords([]);
+                }
+            } else if (drag.moved && point) {
+                selectShapes(shapesInside(shapes.filter((shape) => !shape.hidden), drag.startPoint, point), mode);
             } else if (!drag.adding) {
-                // A click on nothing clears the selection.
-                selectWords([]);
+                select(null);
             }
         } else {
             endPreview();
+            // A click without a drag on one of several selected shapes picks it out.
+            if (drag.kind === "move" && !drag.moved && drag.shapes.length > 1) select(drag.grabbed);
         }
     };
 
@@ -1202,12 +1261,14 @@ export function CardArtCanvas() {
                         />
 
                         {orderedShapes.map((shape) => (
-                            <ShapeView key={shape.id} shape={shape} selected={shape.id === selectedId} />
+                            <ShapeView key={shape.id} shape={shape} selected={chosen.has(shape.id)} />
                         ))}
 
                         {selected && !selected.hidden && tool !== "pan" && tool !== "text" && (
                             <Handles shape={selected} scale={activeView.scale} activeVertex={activeVertex} />
                         )}
+
+                        {tool === "select" && marquee && <SelectionBox corners={marquee} />}
 
                         {tool === "text" && reviewSize && (
                             <TextWordsLayer

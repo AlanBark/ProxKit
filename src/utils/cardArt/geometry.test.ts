@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
     closestOnSegment, curveCount, curvePath, insertVertex, moveVertex, nearestSegment, pathSpans, pointInRings, removeVertex,
-    setAllSmooth, setVertexSmooth, shapePaths, translateShape,
+    setAllSmooth, setVertexSmooth, shapePaths, shapesInside, translateShape,
 } from "./geometry";
 import type { AreaShape, LineShape, Point, Vertex } from "./types";
 
@@ -215,5 +215,27 @@ describe("pointInRings", () => {
         expect(pointInRings({ x: 1, y: 1 }, [square, hole])).toBe(true);
         expect(pointInRings({ x: 5, y: 5 }, [square, hole])).toBe(false);
         expect(pointInRings({ x: 15, y: 5 }, [square, hole])).toBe(false);
+    });
+});
+
+describe("shapesInside", () => {
+    const stroke = (id: string, points: Vertex[]): LineShape => ({ id, kind: "line", name: id, points, closed: false });
+
+    it("takes in the shapes wholly inside the box, whichever way it was dragged", () => {
+        const shapes = [
+            stroke("in", [{ x: 2, y: 2 }, { x: 8, y: 8 }]),
+            stroke("clipped", [{ x: 5, y: 5 }, { x: 15, y: 5 }]),
+            stroke("out", [{ x: 20, y: 20 }, { x: 30, y: 30 }]),
+        ];
+        expect(shapesInside(shapes, { x: 0, y: 0 }, { x: 10, y: 10 })).toEqual(["in"]);
+        expect(shapesInside(shapes, { x: 40, y: 40 }, { x: 0, y: 0 })).toEqual(["in", "clipped", "out"]);
+    });
+
+    it("counts a curve by the way it bulges, not just its points", () => {
+        // Through (0, 0), (5, 4) and (10, 0): the curve rises a little past 4 near its middle.
+        const arch = stroke("arch", [{ x: 0, y: 0 }, { x: 5, y: 4, smooth: true }, { x: 10, y: 0 }]);
+        expect(shapesInside([arch], { x: -1, y: -1 }, { x: 11, y: 4.5 })).toEqual(["arch"]);
+        const bulge = Math.max(...shapePaths(arch)[0].map((p) => p.y));
+        expect(shapesInside([arch], { x: -1, y: -1 }, { x: 11, y: bulge - 0.01 })).toEqual([]);
     });
 });

@@ -151,11 +151,12 @@ function shapeDetail(shape: Shape): string {
     return holes > 0 ? `${fill} · ${holes} hole${holes === 1 ? "" : "s"}` : fill;
 }
 
-/** Every shape, in drawing order. Clicking one selects it. */
+/** Every shape, in drawing order. Clicking one selects it; Shift or Ctrl adds it to the selection. */
 function ShapeList() {
     const shapes = useCardArtStore((state) => state.shapes);
-    const selectedId = useCardArtStore((state) => state.selectedId);
+    const selectedIds = useCardArtStore((state) => state.selectedIds);
     const select = useCardArtStore((state) => state.select);
+    const selectShapes = useCardArtStore((state) => state.selectShapes);
     const commit = useCardArtStore((state) => state.commit);
 
     if (shapes.length === 0) {
@@ -170,7 +171,7 @@ function ShapeList() {
     return (
         <ul className="flex flex-col gap-1">
             {shapes.map((shape) => {
-                const isSelected = shape.id === selectedId;
+                const isSelected = selectedIds.includes(shape.id);
                 return (
                     <li
                         key={shape.id}
@@ -178,7 +179,11 @@ function ShapeList() {
                     >
                         <button
                             type="button"
-                            onClick={() => select(shape.id)}
+                            aria-pressed={isSelected}
+                            onClick={(event) => {
+                                if (event.shiftKey || event.ctrlKey || event.metaKey) selectShapes([shape.id], "toggle");
+                                else select(shape.id);
+                            }}
                             className={`grow min-w-0 flex items-center gap-2 px-2 py-1.5 text-left cursor-pointer ${shape.hidden ? "opacity-50" : ""}`}
                         >
                             {shape.kind === "area"
@@ -212,6 +217,25 @@ function ShapeList() {
     );
 }
 
+/** What can be done with several shapes selected at once. */
+function SelectedShapes({ ids }: { ids: string[] }) {
+    const commit = useCardArtStore((state) => state.commit);
+    const select = useCardArtStore((state) => state.select);
+    const remove = () => {
+        const gone = new Set(ids);
+        commit((list) => list.filter((shape) => !gone.has(shape.id)));
+        select(null);
+    };
+    return (
+        <div className="flex items-center gap-2">
+            <span className={`text-sm ${textStyles.secondary}`}>{ids.length} shapes selected</span>
+            <Button size="sm" color="danger" variant="flat" className="ml-auto" onPress={remove}>
+                Delete {ids.length}
+            </Button>
+        </div>
+    );
+}
+
 /** Project actions, artwork, shapes and the selected shape's settings. */
 export function CardArtSidebar({ saveState }: { saveState: SaveState }) {
     const navigate = useNavigate();
@@ -220,6 +244,7 @@ export function CardArtSidebar({ saveState }: { saveState: SaveState }) {
     const missingImage = useCardArtStore((state) => state.missingImage);
     const shapes = useCardArtStore((state) => state.shapes);
     const selectedId = useCardArtStore((state) => state.selectedId);
+    const selectedIds = useCardArtStore((state) => state.selectedIds);
     const includeCardOutline = useCardArtStore((state) => state.includeCardOutline);
     const setIncludeCardOutline = useCardArtStore((state) => state.setIncludeCardOutline);
 
@@ -354,6 +379,11 @@ export function CardArtSidebar({ saveState }: { saveState: SaveState }) {
             {selected && (
                 <Box title={selected.kind === "area" ? "Area" : "Line"}>
                     <ShapeProperties key={selected.id} shape={selected} />
+                </Box>
+            )}
+            {selectedIds.length > 1 && (
+                <Box title="Selection">
+                    <SelectedShapes ids={selectedIds} />
                 </Box>
             )}
 
