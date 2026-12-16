@@ -45,10 +45,15 @@ const CLOSE_RADIUS = 8;
 const INSERT_RADIUS = 10;
 const DRAG_THRESHOLD = 3;
 /**
- * Width shapes are previewed at, in mm. Roughly a fine pen, so spacing that
- * looks dark here comes out dark on the card.
+ * Width areas' fills and outlines are previewed at, in mm. Roughly a fine pen,
+ * so spacing that looks dark here comes out dark on the card.
  */
 const PEN_PREVIEW_MM = 0.3;
+/**
+ * Lines are drawn as the vector paths they are: a hairline this many screen
+ * pixels wide at any zoom, so exactly where one runs can be seen.
+ */
+const LINE_PX = 1.5;
 
 const AREA_COLOUR = "#22d3ee";
 const LINE_COLOUR = "#f472b6";
@@ -283,10 +288,12 @@ const ShapeView = memo(function ShapeView({ shape, selected }: { shape: Shape; s
                 d={d}
                 fill="none"
                 stroke={LINE_COLOUR}
-                strokeWidth={PEN_PREVIEW_MM}
+                strokeWidth={LINE_PX}
                 strokeLinecap="round"
                 strokeLinejoin="round"
+                vectorEffect="non-scaling-stroke"
                 pointerEvents="none"
+                data-line-path={shape.id}
             />
             <path
                 d={d}

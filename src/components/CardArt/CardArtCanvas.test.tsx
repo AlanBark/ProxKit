@@ -421,6 +421,13 @@ describe("CardArtCanvas", () => {
             expect(store().selectedIds).toEqual([]);
         });
 
+        it("draws lines as hairlines that stay the same width at any zoom", () => {
+            const { svg } = setup();
+            const path = svg.querySelector('[data-line-path="a"]')!;
+            expect(path.getAttribute("stroke-width")).toBe("1.5");
+            expect(path.getAttribute("vector-effect")).toBe("non-scaling-stroke");
+        });
+
         it("adds and takes away with Shift, takes all with Ctrl+A, and moves them all together", () => {
             const { svg, at } = setup();
             fireEvent.pointerDown(shapeAt(svg, "a"), { ...at(12, 20), button: 0, pointerId: 1 });
