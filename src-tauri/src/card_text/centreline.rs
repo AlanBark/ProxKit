@@ -456,10 +456,10 @@ impl Axis {
     }
 
     /// The axis as strokes: polylines from end to end, carrying straight on
-    /// through junctions, and loops - each with whether it is a loop.
-    fn polylines(&self, straight_through: f32) -> Vec<(Vec<Vec2>, bool)> {
+    /// through junctions, and loops.
+    fn polylines(&self, straight_through: f32) -> Vec<AxisLine> {
         let partner = self.straight_through(straight_through);
-        let flat = |i: usize| [self.points[i][0], self.points[i][1]];
+        let flat = |i: usize| self.points[i];
         let edge = |a: usize, b: usize| (a.min(b), a.max(b));
         let mut used: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
         // Where the line goes on to after arriving at `current` from `previous`.
@@ -488,7 +488,9 @@ impl Axis {
             if closed {
                 line.pop();
             }
-            (line, closed)
+            // Dead ends are the tips of strokes; other ends meet another stroke.
+            let free = [self.links[start].len() == 1, !closed && self.links[current].len() == 1];
+            AxisLine { points: line, closed, free }
         };
 
         let mut found = Vec::new();
@@ -515,6 +517,100 @@ impl Axis {
         }
         found
     }
+}
+
+/// A stroke along the medial axis, with the stroke's half-width at each point.
+#[derive(Debug, Clone, PartialEq)]
+struct AxisLine {
+    points: Vec<AxisPoint>,
+    closed: bool,
+    /// Whether each end is the tip of a stroke, rather than where it meets another.
+    free: [bool; 2],
+}
+
+/// How far along `points`, from the first - a stroke's tip - the pen's line
+/// should start, for a ballpoint whose ink is `pen` in radius on letters whose
+/// strokes are usually `usual` in half-width.
+///
+/// The pen lays a round dot of ink. Two things stop the line short of the tip:
+///
+/// - the dot's round end must not run past the letter's end. The letter ends
+///   the tip's half-width past the tip of its centre line - nothing past it,
+///   at a point - so the line stops that much less than the dot's radius
+///   back. On a serif coming to a point: half a pen's width before the point.
+/// - the line should not run on down a sliver far thinner than its ink, so it
+///   also stops where the letter is narrower than half the pen's line - or
+///   than half the letter's own usual width, for small text whose strokes are
+///   all thinner than the pen.
+fn pen_start(points: &[AxisPoint], pen: f32, usual: f32) -> f32 {
+    let overshoot = (pen - points[0][2]).max(0.0);
+    let thinnest = 0.5 * pen.min(usual);
+    let mut travelled = 0.0;
+    let mut sliver = 0.0;
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let step = length(sub([b[0], b[1]], [a[0], a[1]]));
+        if a[2] >= thinnest {
+            sliver = travelled;
+            break;
+        }
+        if b[2] >= thinnest {
+            sliver = travelled + step * (thinnest - a[2]) / (b[2] - a[2]);
+            break;
+        }
+        travelled += step;
+    }
+    overshoot.max(sliver)
+}
+
+/// `points` from `distance` along them on.
+fn from_distance(points: &[AxisPoint], distance: f32) -> Vec<AxisPoint> {
+    let mut travelled = 0.0;
+    for (i, pair) in points.windows(2).enumerate() {
+        let (a, b) = (pair[0], pair[1]);
+        let step = length(sub([b[0], b[1]], [a[0], a[1]]));
+        if travelled + step > distance {
+            let t = ((distance - travelled) / step).clamp(0.0, 1.0);
+            let start = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+            let mut rest = vec![start];
+            rest.extend_from_slice(&points[i + 1..]);
+            return rest;
+        }
+        travelled += step;
+    }
+    points[points.len() - 1..].to_vec()
+}
+
+/// A line with its tips shortened for a pen whose ink is `pen` in radius, on
+/// letters whose strokes are usually `usual` in half-width; see `pen_start`.
+/// None if nothing is left of it: a serif tick the pen's ink from its stem
+/// already covers. A stroke with tips at both ends - a hyphen, a comma -
+/// keeps at least its middle fifth.
+fn trim_for_pen(line: AxisLine, pen: f32, usual: f32) -> Option<Vec<AxisPoint>> {
+    if line.closed || pen <= 0.0 || (!line.free[0] && !line.free[1]) {
+        return Some(line.points);
+    }
+    let total: f32 = line.points.windows(2).map(|p| length(sub([p[1][0], p[1][1]], [p[0][0], p[0][1]]))).sum();
+    let both = line.free[0] && line.free[1];
+    let most = if both { 0.4 * total } else { total };
+    let mut points = line.points;
+    for (end, free) in line.free.into_iter().enumerate() {
+        if !free {
+            continue;
+        }
+        if end == 1 {
+            points.reverse();
+        }
+        let cut = pen_start(&points, pen, usual).min(most);
+        if !both && cut >= total - 1e-3 {
+            return None;
+        }
+        points = from_distance(&points, cut);
+        if end == 1 {
+            points.reverse();
+        }
+    }
+    (points.len() >= 2).then_some(points)
 }
 
 /// The editor's points for a centre line: a corner at each end, wherever it
@@ -552,8 +648,9 @@ fn editor_points(line: &[Vec2], closed: bool, w: f32, settings: &Settings) -> Ve
 }
 
 /// The centre-line strokes of the letters in `ink`, whose strokes are about
-/// `stroke_width` pixels wide.
-pub fn strokes(ink: &Bitmap, stroke_width: f32, settings: &Settings) -> Vec<Stroke> {
+/// `stroke_width` pixels wide, for a pen whose ink is `pen_radius` pixels in
+/// radius - see `trim_for_pen`.
+pub fn strokes(ink: &Bitmap, stroke_width: f32, settings: &Settings, pen_radius: f32) -> Vec<Stroke> {
     let w = stroke_width.max(1.0);
     let mut found = Vec::new();
     for letter in components(ink, true) {
@@ -570,9 +667,12 @@ pub fn strokes(ink: &Bitmap, stroke_width: f32, settings: &Settings) -> Vec<Stro
         let mut letter_strokes: Vec<Stroke> = axis
             .polylines(settings.straight_through)
             .into_iter()
-            .map(|(line, closed)| {
-                let line = if closed { simplify_loop(&line, tolerance) } else { simplify(&line, tolerance) };
-                Stroke { closed: closed && line.len() >= 3, points: editor_points(&line, closed, w, settings) }
+            .filter_map(|line| {
+                let closed = line.closed;
+                let points = trim_for_pen(line, pen_radius, 0.5 * w)?;
+                let flat: Vec<Vec2> = points.iter().map(|p| [p[0], p[1]]).collect();
+                let flat = if closed { simplify_loop(&flat, tolerance) } else { simplify(&flat, tolerance) };
+                Some(Stroke { closed: closed && flat.len() >= 3, points: editor_points(&flat, closed, w, settings) })
             })
             .filter(|stroke| stroke.points.len() >= 2)
             .collect();
@@ -630,7 +730,7 @@ mod tests {
     }
 
     fn trace(bitmap: &Bitmap, w: f32) -> Vec<Stroke> {
-        strokes(bitmap, w, &Settings::default())
+        strokes(bitmap, w, &Settings::default(), 0.0)
     }
 
     fn span(stroke: &Stroke, axis: usize) -> f32 {
@@ -725,8 +825,9 @@ mod tests {
         let lines = axis.polylines(40.0);
         // The stub went; the stem and serif carry on through the junction as one line.
         assert_eq!(lines.len(), 1, "{lines:?}");
-        assert_eq!(lines[0].0.len(), 3);
-        assert!(!lines[0].1);
+        assert_eq!(lines[0].points.len(), 3);
+        assert!(!lines[0].closed);
+        assert_eq!(lines[0].free, [true, true]);
     }
 
     #[test]
@@ -806,10 +907,55 @@ mod tests {
         ];
         let strokes = Axis::new(&lines, |_| true).polylines(40.0);
         assert_eq!(strokes.len(), 2, "{strokes:?}");
-        assert!(strokes.iter().all(|(line, closed)| line.len() == 3 && !closed));
+        assert!(strokes.iter().all(|line| line.points.len() == 3 && !line.closed));
         // A T: the bar is one stroke, the stem another.
         let t = vec![lines[0].clone(), lines[1].clone(), lines[3].clone()];
         assert_eq!(Axis::new(&t, |_| true).polylines(40.0).len(), 2);
+    }
+
+    /// A stroke 20 long from a tip at x = 0, its half-width along it given by `width`.
+    fn tapering(width: impl Fn(f32) -> f32, free: [bool; 2]) -> AxisLine {
+        let points = (0..=20).map(|x| [x as f32, 0.0, width(x as f32)]).collect();
+        AxisLine { points, closed: false, free }
+    }
+
+    #[test]
+    fn a_serif_coming_to_a_point_stops_half_a_pen_width_before_it() {
+        // Half-width 0 at the point, growing quickly: thick enough at once.
+        let serif = tapering(|x| (0.5 * x).min(4.0), [true, false]);
+        let trimmed = trim_for_pen(serif, 2.0, 4.0).unwrap();
+        assert!((trimmed[0][0] - 2.0).abs() < 1e-4, "{trimmed:?}");
+        assert_eq!(trimmed.last().unwrap()[0], 20.0);
+    }
+
+    #[test]
+    fn a_long_sliver_is_cut_back_to_where_the_letter_is_half_as_wide_as_the_pen() {
+        // Half-width 0.1 a pixel from the tip: 1 - half the pen's 2 - at x = 10.
+        let tail = tapering(|x| (0.1 * x).min(4.0), [true, false]);
+        let trimmed = trim_for_pen(tail, 2.0, 4.0).unwrap();
+        assert!((trimmed[0][0] - 10.0).abs() < 1e-4, "{trimmed:?}");
+    }
+
+    #[test]
+    fn a_stroke_thinner_than_the_pen_stops_short_by_the_overshoot() {
+        // Half-width 0.5 everywhere against a pen 2 in radius: the ink's round
+        // end would reach 2 past the line's end, the letter only 0.5 past it.
+        let thin = tapering(|_| 0.5, [true, false]);
+        let trimmed = trim_for_pen(thin, 2.0, 0.5).unwrap();
+        assert!((trimmed[0][0] - 1.5).abs() < 1e-4, "{trimmed:?}");
+    }
+
+    #[test]
+    fn only_tips_are_trimmed_and_ticks_the_stem_covers_go() {
+        let joined = tapering(|x| (0.25 * x).min(4.0), [false, false]);
+        assert_eq!(trim_for_pen(joined.clone(), 2.0, 4.0), Some(joined.points));
+        // A short serif tick off a stem, thinner than the pen along all of it.
+        let tick = AxisLine { points: vec![[0.0, 0.0, 0.3], [1.0, 0.0, 0.4]], closed: false, free: [true, false] };
+        assert_eq!(trim_for_pen(tick, 2.0, 4.0), None);
+        // A dash with tips at both ends keeps its middle.
+        let dash = tapering(|_| 0.5, [true, true]);
+        let kept = trim_for_pen(dash, 20.0, 0.5).unwrap();
+        assert!((kept[0][0] - 8.0).abs() < 1e-4 && (kept.last().unwrap()[0] - 12.0).abs() < 1e-4, "{kept:?}");
     }
 
     #[test]
@@ -817,8 +963,8 @@ mod tests {
         let square = vec![vec![[0.0, 0.0, 2.0], [10.0, 0.0, 2.0], [10.0, 10.0, 2.0], [0.0, 10.0, 2.0], [0.0, 0.0, 2.0]]];
         let lines = Axis::new(&square, |_| true).polylines(40.0);
         assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].0.len(), 4);
-        assert!(lines[0].1);
+        assert_eq!(lines[0].points.len(), 4);
+        assert!(lines[0].closed);
     }
 
     #[test]

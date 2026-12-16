@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import type { TracedText } from "../types/generated/TracedText";
-import { findCardText, traceCardText, wordsOnCard, type ImageSize, type TextWord } from "../utils/cardArt/cardText";
+import {
+    cardToImageLength, findCardText, traceCardText, wordsOnCard, type ImageSize, type TextWord,
+} from "../utils/cardArt/cardText";
 
 /**
  * Card Art's text tracing, between finding the words on the card and tracing
@@ -11,6 +13,22 @@ import { findCardText, traceCardText, wordsOnCard, type ImageSize, type TextWord
  */
 
 export type TextReviewStatus = "finding" | "reviewing" | "tracing" | "failed";
+
+/** A fine-to-medium ballpoint's line, in mm. */
+export const DEFAULT_PEN_WIDTH = 0.4;
+export const MIN_PEN_WIDTH = 0.05;
+export const MAX_PEN_WIDTH = 2;
+const PEN_WIDTH_KEY = "proxkit.cardArt.penWidth";
+
+/** The pen width last used, from the last session. */
+function savedPenWidth(): number {
+    try {
+        const saved = Number(localStorage.getItem(PEN_WIDTH_KEY));
+        return saved >= MIN_PEN_WIDTH && saved <= MAX_PEN_WIDTH ? saved : DEFAULT_PEN_WIDTH;
+    } catch {
+        return DEFAULT_PEN_WIDTH;
+    }
+}
 
 interface TextReviewState {
     /** Null when no text is being reviewed. */
@@ -24,6 +42,11 @@ interface TextReviewState {
     past: TextWord[][];
     future: TextWord[][];
     error: string | null;
+    /**
+     * The width of the pen's line, in mm. Kept between reviews and sessions:
+     * it is the user's pen, not the card's.
+     */
+    penWidth: number;
 
     /** Finds the words on the image, replacing any review under way. */
     start: (imagePath: string, bleed: number) => Promise<void>;
@@ -33,8 +56,12 @@ interface TextReviewState {
     deleteSelected: () => void;
     undo: () => void;
     redo: () => void;
-    /** Traces the words left. Null if the review ended or tracing failed. */
-    trace: () => Promise<TracedText | null>;
+    setPenWidth: (mm: number) => void;
+    /**
+     * Traces the words left, on a card with `bleed` mm round it. Null if the
+     * review ended or tracing failed.
+     */
+    trace: (bleed: number) => Promise<TracedText | null>;
     cancel: () => void;
 }
 
@@ -58,6 +85,17 @@ let run = 0;
 
 export const useTextReviewStore = create<TextReviewState>((set, get) => ({
     ...idle,
+    penWidth: savedPenWidth(),
+
+    setPenWidth: (mm) => {
+        const penWidth = Math.min(MAX_PEN_WIDTH, Math.max(MIN_PEN_WIDTH, mm));
+        try {
+            localStorage.setItem(PEN_WIDTH_KEY, String(penWidth));
+        } catch {
+            // Not kept for next time, then; this session still has it.
+        }
+        set({ penWidth });
+    },
 
     start: async (imagePath, bleed) => {
         const mine = ++run;
@@ -111,13 +149,13 @@ export const useTextReviewStore = create<TextReviewState>((set, get) => ({
         return { words: next, past: [...state.past, state.words], future: rest, selected: [] };
     }),
 
-    trace: async () => {
-        const { status, imagePath, size, words } = get();
+    trace: async (bleed) => {
+        const { status, imagePath, size, words, penWidth } = get();
         if (status !== "reviewing" || !imagePath || !size || words.length === 0) return null;
         const mine = ++run;
         set({ status: "tracing", error: null });
         try {
-            const traced = await traceCardText(imagePath, words);
+            const traced = await traceCardText(imagePath, words, cardToImageLength(penWidth, size, bleed));
             if (mine !== run) return null;
             if (traced.width !== size.width || traced.height !== size.height) {
                 set({ status: "reviewing", error: "The card image changed since the text was found. Find it again." });

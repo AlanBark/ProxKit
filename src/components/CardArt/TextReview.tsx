@@ -1,7 +1,7 @@
 import { memo } from "react";
-import { Button, Spinner, Tooltip } from "@heroui/react";
+import { Button, NumberInput, Spinner, Tooltip } from "@heroui/react";
 import { Trash2 } from "lucide-react";
-import { useTextReviewStore } from "../../stores/textReviewStore";
+import { MAX_PEN_WIDTH, MIN_PEN_WIDTH, useTextReviewStore } from "../../stores/textReviewStore";
 import { imageToCard, type ImageSize, type TextWord } from "../../utils/cardArt/cardText";
 import type { Point } from "../../utils/cardArt/types";
 import { Tip } from "./Tip";
@@ -81,6 +81,8 @@ export function TextReviewBar({ onTrace, onRetry, onCancel }: {
     const selectedCount = useTextReviewStore((s) => s.selected.length);
     const error = useTextReviewStore((s) => s.error);
     const deleteSelected = useTextReviewStore((s) => s.deleteSelected);
+    const penWidth = useTextReviewStore((s) => s.penWidth);
+    const setPenWidth = useTextReviewStore((s) => s.setPenWidth);
 
     if (!status) return null;
     const cancel = (
@@ -121,6 +123,29 @@ export function TextReviewBar({ onTrace, onRetry, onCancel }: {
                                     <Trash2 className="w-4 h-4" />
                                 </Button>
                             </span>
+                        </Tooltip>
+                        <Tooltip
+                            content={<Tip name="Pen width" note="Your pen's line. Strokes stop where its ink would run past a letter's end." />}
+                            placement="bottom"
+                            delay={400}
+                        >
+                            <NumberInput
+                                aria-label="Pen width"
+                                value={penWidth}
+                                onValueChange={(value) => {
+                                    if (Number.isFinite(value)) setPenWidth(value);
+                                }}
+                                minValue={MIN_PEN_WIDTH}
+                                maxValue={MAX_PEN_WIDTH}
+                                step={0.05}
+                                size="sm"
+                                variant="flat"
+                                radius="sm"
+                                className="w-28"
+                                isDisabled={status === "tracing"}
+                                startContent={<span className="text-default-500 text-xs pointer-events-none shrink-0">Pen</span>}
+                                endContent={<span className="text-default-400 text-xs pointer-events-none shrink-0">mm</span>}
+                            />
                         </Tooltip>
                         <Tooltip content={<Tip name="Trace" keys="Enter" />} placement="bottom" delay={400}>
                             <span className="flex">

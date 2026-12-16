@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { FoundText } from "../types/generated/FoundText";
 import type { TracedText } from "../types/generated/TracedText";
@@ -112,25 +113,38 @@ describe("textReviewStore", () => {
         review().deleteSelected();
         invoke.mockResolvedValueOnce(TRACED);
 
-        const traced = await review().trace();
+        review().setPenWidth(0.5);
+        const traced = await review().trace(3);
 
         expect(traced).toBe(TRACED);
+        // 0.5 mm on a 690 pixel wide image of a card 63 + 2 x 3 mm across.
         expect(invoke).toHaveBeenLastCalledWith("trace_card_text", {
             path: "C:/cards/card.png",
             words: [FOUND.words[0].corners, FOUND.words[2].corners],
+            penWidth: 5,
         });
         expect(review().status).toBeNull();
+    });
+
+    it("keeps the pen width within reason and for next time", () => {
+        review().setPenWidth(0.35);
+        expect(review().penWidth).toBe(0.35);
+        expect(localStorage.getItem("proxkit.cardArt.penWidth")).toBe("0.35");
+        review().setPenWidth(50);
+        expect(review().penWidth).toBe(2);
+        review().cancel();
+        expect(review().penWidth).toBe(2);
     });
 
     it("keeps the review going if tracing fails or the image has changed", async () => {
         await startReviewing();
         invoke.mockRejectedValueOnce("Could not read card.png as an image");
-        expect(await review().trace()).toBeNull();
+        expect(await review().trace(3)).toBeNull();
         expect(review().status).toBe("reviewing");
         expect(review().error).toBe("Could not read card.png as an image");
 
         invoke.mockResolvedValueOnce({ ...TRACED, width: 1380 });
-        expect(await review().trace()).toBeNull();
+        expect(await review().trace(3)).toBeNull();
         expect(review().status).toBe("reviewing");
         expect(review().words).toHaveLength(3);
     });

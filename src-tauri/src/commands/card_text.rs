@@ -130,13 +130,14 @@ pub async fn find_card_text(path: String) -> Result<FoundText, String> {
 }
 
 /// Traces the letters in each of `words` - boxes from `find_card_text` - in
-/// the card image at `path`.
+/// the card image at `path`, for a pen whose line is `pen_width` image pixels
+/// wide: the tips of strokes stop where its ink would spill past the letter.
 #[tauri::command]
-pub async fn trace_card_text(path: String, words: Vec<Vec<ImagePoint>>) -> Result<TracedText, String> {
+pub async fn trace_card_text(path: String, words: Vec<Vec<ImagePoint>>, pen_width: f32) -> Result<TracedText, String> {
     off_thread(move || {
         let boxes = words.iter().map(|corners| to_corners(corners)).collect::<Result<Vec<_>, _>>()?;
         let image = open_image(&path)?;
-        let traced = card_text::trace_regions(&image, &boxes, &Settings::default())
+        let traced = card_text::trace_regions(&image, &boxes, &Settings::default(), pen_width.max(0.0))
             .into_iter()
             .map(|strokes| strokes.into_iter().map(to_traced).collect())
             .collect();

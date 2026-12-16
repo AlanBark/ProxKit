@@ -677,7 +677,7 @@ export function CardArtCanvas() {
     };
 
     const traceText = async () => {
-        const traced = await useTextReviewStore.getState().trace();
+        const traced = await useTextReviewStore.getState().trace(useCardArtStore.getState().bleed);
         if (!traced) return;
         const { shapes: current, bleed: currentBleed } = useCardArtStore.getState();
         const lines = tracedLines(traced, currentBleed, current);

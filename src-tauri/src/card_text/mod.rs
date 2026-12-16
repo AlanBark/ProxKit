@@ -45,11 +45,14 @@ fn typical_height(regions: &[Corners]) -> f32 {
 /// The pen strokes down the middle of the letters in one region, in card
 /// image pixels. Empty if nothing in the box looks like letters.
 /// `typical_height` is the card's usual text height; see `mask::word_mask`.
-fn trace_region(image: &RgbImage, corners: &Corners, settings: &Settings, typical_height: f32) -> Vec<Stroke> {
+/// `pen_width` is the width of the pen's line in image pixels, for where to
+/// stop the strokes' tips; see `centreline::trim_for_pen`.
+fn trace_region(image: &RgbImage, corners: &Corners, settings: &Settings, typical_height: f32, pen_width: f32) -> Vec<Stroke> {
     let Some(letters) = mask::word_mask(image, corners, settings, typical_height, true) else {
         return Vec::new();
     };
-    let mut strokes = centreline::strokes(&letters.ink, letters.stroke_width, settings);
+    let pen_radius = 0.5 * pen_width * letters.scale;
+    let mut strokes = centreline::strokes(&letters.ink, letters.stroke_width, settings, pen_radius);
     for stroke in &mut strokes {
         for point in &mut stroke.points {
             [point.x, point.y] = letters.to_image(point.x, point.y);
@@ -58,10 +61,11 @@ fn trace_region(image: &RgbImage, corners: &Corners, settings: &Settings, typica
     strokes
 }
 
-/// The strokes through the letters of each region, side by side.
-pub fn trace_regions(image: &RgbImage, regions: &[Corners], settings: &Settings) -> Vec<Vec<Stroke>> {
+/// The strokes through the letters of each region, side by side, for a pen
+/// whose line is `pen_width` image pixels wide.
+pub fn trace_regions(image: &RgbImage, regions: &[Corners], settings: &Settings, pen_width: f32) -> Vec<Vec<Stroke>> {
     let typical = typical_height(regions);
-    regions.par_iter().map(|corners| trace_region(image, corners, settings, typical)).collect()
+    regions.par_iter().map(|corners| trace_region(image, corners, settings, typical, pen_width)).collect()
 }
 
 /// Whether a region has enough letters in it to be worth tracing, rather
@@ -112,7 +116,8 @@ mod tests {
     /// ```text
     /// PROXKIT_TEXT_SAMPLES   a card image, or a folder of them
     /// PROXKIT_TEXT_OUT       the folder to draw into
-    /// PROXKIT_TEXT_SETTINGS  optional changes to `Settings`, e.g. margin=0.5,spur=1.2
+    /// PROXKIT_TEXT_SETTINGS  optional changes to `Settings`, e.g. margin=0.8,corner=30
+    /// PROXKIT_PEN_MM         the pen's line width in mm, 0.4 if not given
     ///
     /// cargo test --lib check_sample_cards -- --ignored --nocapture
     /// ```
@@ -219,7 +224,10 @@ mod tests {
         let found = detect::find_regions(&image, settings).expect("detection");
         let detected = started.elapsed();
         let words: Vec<Corners> = found.iter().map(|(_, corners)| *corners).collect();
-        let traced = trace_regions(&image, &words, settings);
+        // A 0.4 mm pen, on a card with 3 mm bleed - or as PROXKIT_PEN_MM says.
+        let pen_mm: f32 = std::env::var("PROXKIT_PEN_MM").ok().and_then(|v| v.parse().ok()).unwrap_or(0.4);
+        let pen_width = pen_mm * image.width() as f32 / (63.0 + 2.0 * 3.0);
+        let traced = trace_regions(&image, &words, settings, pen_width);
         let typical = typical_height(&words);
         let empty: Vec<usize> = (0..words.len())
             .filter(|&i| traced[i].is_empty() || !worth_tracing(&image, &words[i], settings, typical))

@@ -529,6 +529,8 @@ describe("CardArtCanvas", () => {
             expect(invoke).toHaveBeenLastCalledWith("trace_card_text", {
                 path: PATH,
                 words: [FOUND.words[0].corners, FOUND.words[2].corners],
+                // The pen's line in the image's pixels: 10 a mm here.
+                penWidth: useTextReviewStore.getState().penWidth * 10,
             });
             expect(store().shapes.map((shape) => shape.name)).toEqual(["Text 1", "Text 2", "Text 3"]);
             expect(store().shapes[0]).toMatchObject({ kind: "line", points: [{ x: 8, y: 38 }, { x: 13, y: 38 }] });

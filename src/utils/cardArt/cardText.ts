@@ -34,8 +34,17 @@ export function findCardText(path: string): Promise<FoundText> {
     return invoke<FoundText>("find_card_text", { path });
 }
 
-export function traceCardText(path: string, words: TextWord[]): Promise<TracedText> {
-    return invoke<TracedText>("trace_card_text", { path, words: words.map((word) => word.corners) });
+/**
+ * Traces the letters in `words`, for a pen whose line is `penWidth` image
+ * pixels wide: strokes' tips stop where its ink would run past the letter.
+ */
+export function traceCardText(path: string, words: TextWord[], penWidth: number): Promise<TracedText> {
+    return invoke<TracedText>("trace_card_text", { path, words: words.map((word) => word.corners), penWidth });
+}
+
+/** How many of the image's pixels a length on the card covers. */
+export function cardToImageLength(mm: number, size: ImageSize, bleed: number): number {
+    return (mm * size.width) / (CARD_DIMENSIONS.width + 2 * bleed);
 }
 
 /** Where a point in the image falls on the card, in mm. */
