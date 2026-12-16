@@ -1,52 +1,40 @@
-//! Card Art's text tracing: find the words on a card, then trace the centre
-//! line of each letter in the words the user keeps, as pen strokes.
+//! Card Art's text tracing: find the text on a card, then trace the centre
+//! line of each letter in the regions the user keeps, as pen strokes.
+//!
+//! - Finding text: PaddleOCR's PP-OCRv5 detection model (`detect`).
+//! - Cutting out letters: split from their background within each region (`mask`).
+//! - Centre lines: the medial axis of each letter's outline, by the
+//!   `centerline` crate (`centreline`).
 //!
 //! Every number it can be tuned by is in `Settings`. The sample card check at
 //! the end of this file runs the whole thing over a folder of cards and draws
 //! what happened, which is how to tell what a setting needs to be.
 
+mod centreline;
 mod detect;
 mod mask;
 mod settings;
-mod skeleton;
 
 use image::RgbImage;
 use rayon::prelude::*;
 
+pub use centreline::Stroke;
 pub use detect::Corners;
 pub use settings::Settings;
-pub use skeleton::Stroke;
 
-/// What was found on the card.
-pub struct FoundWords {
-    /// The words, in lines of text in reading order.
-    pub lines: Vec<Vec<Corners>>,
-    /// What the detector took for words but looked like specks of artwork.
-    pub specks: Vec<Corners>,
+/// A region of text found on the card: which line of text it is on, counting
+/// in reading order, and its box.
+pub type Region = (usize, Corners);
+
+/// The text on the card, in reading order, leaving out anything not worth
+/// tracing.
+pub fn find_text(image: &RgbImage, settings: &Settings) -> Result<Vec<Region>, String> {
+    Ok(drop_untraceable(image, detect::find_regions(image, settings)?, settings))
 }
 
-/// The words on the card, as level boxes: text on a card runs level, and the
-/// tilted boxes ocrs would give - a slash tips 1/1's - cut the ends off letters.
-pub fn find_text(image: &RgbImage, settings: &Settings) -> Result<FoundWords, String> {
-    Ok(drop_specks(detect::find_words(image, settings)?, settings))
-}
-
-/// Sets aside what the detector takes for words in busy artwork: specks much
-/// smaller than the card's text, each on a line of its own. Real small text -
-/// the collector number, the artist - comes in lines of several words.
-fn drop_specks(lines: Vec<Vec<Corners>>, settings: &Settings) -> FoundWords {
-    let height = |corners: &Corners| mask::WordBox::from_corners(corners).text_height();
-    let all: Vec<Corners> = lines.iter().flatten().copied().collect();
-    let typical = typical_height(&all);
-    let (lines, specks): (Vec<_>, Vec<_>) = lines
-        .into_iter()
-        .partition(|line| line.len() > 1 || line.iter().all(|c| height(c) >= settings.speck_height * typical));
-    FoundWords { lines, specks: specks.into_iter().flatten().collect() }
-}
-
-/// The middle of the words' heights: the card's usual size of text.
-fn typical_height(words: &[Corners]) -> f32 {
-    let mut heights: Vec<f32> = words.iter().map(|c| mask::WordBox::from_corners(c).text_height()).collect();
+/// The middle of the regions' heights: the card's usual size of text.
+fn typical_height(regions: &[Corners]) -> f32 {
+    let mut heights: Vec<f32> = regions.iter().map(|c| mask::WordBox::from_corners(c).text_height()).collect();
     if heights.is_empty() {
         return 0.0;
     }
@@ -54,54 +42,45 @@ fn typical_height(words: &[Corners]) -> f32 {
     *heights.select_nth_unstable_by(middle, f32::total_cmp).1
 }
 
-/// The pen strokes down the middle of the letters in one word, in card image
-/// pixels. Empty if nothing in the box looks like letters. `typical_height`
-/// is the card's usual text height; see `mask::word_mask`.
-fn trace_word(image: &RgbImage, corners: &Corners, settings: &Settings, typical_height: f32) -> Vec<Stroke> {
-    let Some(word) = mask::word_mask(image, corners, settings, typical_height, true) else {
+/// The pen strokes down the middle of the letters in one region, in card
+/// image pixels. Empty if nothing in the box looks like letters.
+/// `typical_height` is the card's usual text height; see `mask::word_mask`.
+fn trace_region(image: &RgbImage, corners: &Corners, settings: &Settings, typical_height: f32) -> Vec<Stroke> {
+    let Some(letters) = mask::word_mask(image, corners, settings, typical_height, true) else {
         return Vec::new();
     };
-    let mut strokes = skeleton::strokes(&word.ink, word.stroke_width, settings);
+    let mut strokes = centreline::strokes(&letters.ink, letters.stroke_width, settings);
     for stroke in &mut strokes {
         for point in &mut stroke.points {
-            [point.x, point.y] = word.to_image(point.x, point.y);
+            [point.x, point.y] = letters.to_image(point.x, point.y);
         }
     }
     strokes
 }
 
-/// The strokes through the letters of each word, side by side.
-pub fn trace_words(image: &RgbImage, words: &[Corners], settings: &Settings) -> Vec<Vec<Stroke>> {
-    let typical = typical_height(words);
-    words.par_iter().map(|corners| trace_word(image, corners, settings, typical)).collect()
+/// The strokes through the letters of each region, side by side.
+pub fn trace_regions(image: &RgbImage, regions: &[Corners], settings: &Settings) -> Vec<Vec<Stroke>> {
+    let typical = typical_height(regions);
+    regions.par_iter().map(|corners| trace_region(image, corners, settings, typical)).collect()
 }
 
-/// Whether a found word has enough letters in it to be worth tracing, rather
-/// than being a patch of frame or artwork texture the detector boxed.
+/// Whether a region has enough letters in it to be worth tracing, rather
+/// than being a patch of frame or artwork texture.
 fn worth_tracing(image: &RgbImage, corners: &Corners, settings: &Settings, typical_height: f32) -> bool {
-    let Some(word) = mask::word_mask(image, corners, settings, typical_height, false) else {
+    let Some(letters) = mask::word_mask(image, corners, settings, typical_height, false) else {
         return false;
     };
     let shape = mask::WordBox::from_corners(corners);
     let area = 4.0 * shape.half_width * shape.half_height;
-    word.ink.ink().count() as f32 >= settings.min_coverage * area
+    letters.ink.ink().count() as f32 >= settings.min_coverage * area
 }
 
-/// Leaves out the words not worth tracing - bits of frame and texture the
-/// detector boxed - so they need not be deleted by hand. Cutting out a whole
-/// card's words takes a few tens of milliseconds, so this is cheap.
-pub fn drop_untraceable(image: &RgbImage, found: FoundWords, settings: &Settings) -> FoundWords {
-    let words: Vec<Corners> = found.lines.iter().flatten().copied().collect();
-    let typical = typical_height(&words);
-    let worth: Vec<bool> = words.par_iter().map(|corners| worth_tracing(image, corners, settings, typical)).collect();
-    let mut worth = worth.into_iter();
-    let lines = found
-        .lines
-        .into_iter()
-        .map(|line| line.into_iter().filter(|_| worth.next().unwrap_or(false)).collect::<Vec<_>>())
-        .filter(|line| !line.is_empty())
-        .collect();
-    FoundWords { lines, specks: found.specks }
+/// Leaves out the regions not worth tracing, so they need not be deleted by hand.
+fn drop_untraceable(image: &RgbImage, regions: Vec<Region>, settings: &Settings) -> Vec<Region> {
+    let boxes: Vec<Corners> = regions.iter().map(|(_, corners)| *corners).collect();
+    let typical = typical_height(&boxes);
+    let worth: Vec<bool> = boxes.par_iter().map(|corners| worth_tracing(image, corners, settings, typical)).collect();
+    regions.into_iter().zip(worth).filter(|(_, keep)| *keep).map(|(region, _)| region).collect()
 }
 
 #[cfg(test)]
@@ -115,18 +94,6 @@ mod tests {
     }
 
     #[test]
-    fn sets_aside_lone_specks_but_keeps_small_text_in_lines_and_big_lone_words() {
-        let text = vec![word(0.0, 0.0, 100.0, 40.0), word(110.0, 0.0, 80.0, 40.0)];
-        let collector = vec![word(0.0, 200.0, 50.0, 15.0), word(60.0, 200.0, 50.0, 15.0)];
-        let power = vec![word(300.0, 300.0, 60.0, 45.0)];
-        let speck = word(500.0, 100.0, 12.0, 10.0);
-        let lines = vec![text.clone(), vec![speck], collector.clone(), power.clone()];
-        let found = drop_specks(lines, &Settings::default());
-        assert_eq!(found.lines, vec![text, collector, power]);
-        assert_eq!(found.specks, vec![speck]);
-    }
-
-    #[test]
     fn leaves_out_boxes_with_hardly_any_ink_in_them() {
         // A letter, and a patch of background with one speck in it.
         let image = RgbImage::from_fn(200, 100, |x, y| {
@@ -136,9 +103,8 @@ mod tests {
         });
         let letter = word(30.0, 15.0, 30.0, 40.0);
         let texture = word(120.0, 15.0, 70.0, 40.0);
-        let found = FoundWords { lines: vec![vec![letter, texture], vec![texture]], specks: Vec::new() };
-        let kept = drop_untraceable(&image, found, &Settings::default());
-        assert_eq!(kept.lines, vec![vec![letter]]);
+        let kept = drop_untraceable(&image, vec![(0, letter), (0, texture), (1, texture)], &Settings::default());
+        assert_eq!(kept, vec![(0, letter)]);
     }
 
     /// Checks text tracing on sample cards, drawing what happened to each.
@@ -153,10 +119,10 @@ mod tests {
     ///
     /// Each card gets `<name>.png`, faded, with the strokes traced in magenta -
     /// curved as the editor curves them, squares at corner points and blue dots
-    /// at curve points - and each word's box: cyan if it traced, red if it was
-    /// not worth tracing (see `Settings::min_coverage`), yellow if it was set
-    /// aside as a speck. `<name>.json` has the strokes' points. The editor never shows red or
-    /// yellow words, nor ones whose middle is in the bleed. Each red word gets
+    /// at curve points - and each region's box: cyan if it traced, red if it
+    /// was not worth tracing (see `Settings::min_coverage`). `<name>.json` has
+    /// the strokes' points. The editor never shows red regions, nor ones whose
+    /// middle is in the bleed. Each red region gets
     /// `<name>.word<N>.png` too: the image, what the split took for ink, and
     /// the letters kept from that. A run prints a line per card.
     #[test]
@@ -250,17 +216,18 @@ mod tests {
             Err(e) => return println!("{name}: could not open ({e})"),
         };
         let started = std::time::Instant::now();
-        let found = find_text(&image, settings).expect("detection");
-        let words: Vec<Corners> = found.lines.iter().flatten().copied().collect();
-        let traced = trace_words(&image, &words, settings);
+        let found = detect::find_regions(&image, settings).expect("detection");
+        let detected = started.elapsed();
+        let words: Vec<Corners> = found.iter().map(|(_, corners)| *corners).collect();
+        let traced = trace_regions(&image, &words, settings);
         let typical = typical_height(&words);
         let empty: Vec<usize> = (0..words.len())
             .filter(|&i| traced[i].is_empty() || !worth_tracing(&image, &words[i], settings, typical))
             .collect();
         println!(
-            "{name}: {} words, {} set aside as specks, {} not worth tracing {:?}, {} strokes, {:?}",
+            "{name}: {} regions found in {:?}, {} not worth tracing {:?}, {} strokes, {:?} in all",
             words.len(),
-            found.specks.len(),
+            detected,
             empty.len(),
             empty,
             traced.iter().map(Vec::len).sum::<usize>(),
@@ -292,9 +259,6 @@ mod tests {
                 line(corners[side], corners[(side + 1) % 4], colour);
             }
         };
-        for speck in &found.specks {
-            outline(speck, Rgb([230, 180, 0]));
-        }
         for (index, corners) in words.iter().enumerate() {
             let colour = if empty.contains(&index) { Rgb([230, 30, 30]) } else { Rgb([0, 170, 230]) };
             outline(corners, colour);
@@ -366,4 +330,5 @@ mod tests {
         }
     }
 }
+
 

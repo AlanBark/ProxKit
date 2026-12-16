@@ -6,12 +6,12 @@ import { imageToCard, type ImageSize, type TextWord } from "../../utils/cardArt/
 import type { Point } from "../../utils/cardArt/types";
 import { Tip } from "./Tip";
 
-/** Found words, and the box dragged to select them. */
+/** Found text, and the box dragged to select it. */
 const WORD_COLOUR = "#fb923c";
 
 /**
- * The words found on the card, drawn as their boxes, in card mm. Each box
- * carries `data-word` for the canvas to tell which was clicked.
+ * The text found on the card - mostly whole lines - drawn as boxes, in card
+ * mm. Each box carries `data-word` for the canvas to tell which was clicked.
  */
 export const TextWordsLayer = memo(function TextWordsLayer({ words, size, bleed, selected, marquee }: {
     words: TextWord[];
@@ -69,7 +69,7 @@ function plural(count: number, one: string): string {
 
 /**
  * The text tool's own controls, under the tools while it is on: delete the
- * selected words, trace the rest, or stop.
+ * selected lines, trace the rest, or stop.
  */
 export function TextReviewBar({ onTrace, onRetry, onCancel }: {
     onTrace: () => void;
@@ -114,7 +114,7 @@ export function TextReviewBar({ onTrace, onRetry, onCancel }: {
                                     size="sm"
                                     radius="sm"
                                     variant="flat"
-                                    aria-label={`Delete ${plural(selectedCount, "selected word")}`}
+                                    aria-label={`Delete ${plural(selectedCount, "selected line")}`}
                                     isDisabled={selectedCount === 0 || status === "tracing"}
                                     onPress={deleteSelected}
                                 >
@@ -132,7 +132,7 @@ export function TextReviewBar({ onTrace, onRetry, onCancel }: {
                                     isLoading={status === "tracing"}
                                     onPress={onTrace}
                                 >
-                                    {count === 0 ? "No words left" : `Trace ${plural(count, "word")}`}
+                                    {count === 0 ? "Nothing left" : `Trace ${plural(count, "line")}`}
                                 </Button>
                             </span>
                         </Tooltip>

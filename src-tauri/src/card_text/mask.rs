@@ -196,8 +196,14 @@ impl WordBox {
 
     /// Whether `point` is inside the box grown by `grow` on every side.
     pub fn contains(&self, point: [f32; 2], grow: f32) -> bool {
+        self.contains_grown(point, grow, grow)
+    }
+
+    /// Whether `point` is inside the box grown by `along` at its ends and
+    /// `across` above and below.
+    pub fn contains_grown(&self, point: [f32; 2], along: f32, across: f32) -> bool {
         let [u, v] = self.local(point);
-        u.abs() <= self.half_width + grow && v.abs() <= self.half_height + grow
+        u.abs() <= self.half_width + along && v.abs() <= self.half_height + across
     }
 
     /// The corners of the box grown by `grow`, going round it.
@@ -310,7 +316,8 @@ fn ink_level(inside: &[u8], around: &mut [u8], spread: u8, wide: bool) -> (bool,
 /// The margin is measured from `typical_height` - the card's usual text
 /// height - when the box is shorter, so a dash or a bullet, whose box can be
 /// smaller than the mark itself, is not mistaken for a line running off.
-/// Such a box also gets some slack round it for where its mark's middle is.
+/// Every box gets some slack round it for where a mark's middle is - more
+/// for such a box.
 ///
 /// With `enlarge`, letters whose strokes are thinner than
 /// `settings.target_stroke` are cut out again at a larger scale, the image
@@ -354,9 +361,12 @@ fn cut_out(
     }
     let reference = height.max(typical_height);
     let margin = settings.margin * reference;
-    // A box much smaller than the card's text - a dash, a bullet - may sit a
-    // little off its mark, so its mark's middle may be a little outside it.
-    let slack = 0.25 * (reference - height);
+    // A mark's middle may be a little outside its box: the dot of an i sits
+    // at the very top of a line's box, and a box much smaller than the card's
+    // text - a dash, a bullet - may sit a little off its mark. Only above and
+    // below for a line's dots, so the next region along keeps its own letters.
+    let small_box = 0.25 * (reference - height);
+    let (slack_along, slack_across) = (small_box, small_box + 0.15 * height);
 
     let outline = word.outline(margin);
     let clamp_x = |v: f32| (v.max(0.0) as usize).min(image.width() as usize);
@@ -427,7 +437,7 @@ fn cut_out(
             .pixels
             .iter()
             .any(|&(x, y)| !word.contains(centre_of(x, y), margin - 1.5));
-        if patch.pixels.len() >= min_area && !reaches_margin && word.contains(middle, slack) {
+        if patch.pixels.len() >= min_area && !reaches_margin && word.contains_grown(middle, slack_along, slack_across) {
             for &(x, y) in &patch.pixels {
                 ink.set(x, y, true);
             }

@@ -117,17 +117,11 @@ async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> 
 pub async fn find_card_text(path: String) -> Result<FoundText, String> {
     off_thread(move || {
         let image = open_image(&path)?;
-        let settings = Settings::default();
-        let found = card_text::drop_untraceable(&image, card_text::find_text(&image, &settings)?, &settings);
-        let words = found
-            .lines
+        let words = card_text::find_text(&image, &Settings::default())?
             .into_iter()
-            .enumerate()
-            .flat_map(|(line, words)| {
-                words.into_iter().map(move |corners| FoundWord {
-                    corners: corners.iter().map(|&[x, y]| ImagePoint { x, y }).collect(),
-                    line: line as u32,
-                })
+            .map(|(line, corners)| FoundWord {
+                corners: corners.iter().map(|&[x, y]| ImagePoint { x, y }).collect(),
+                line: line as u32,
             })
             .collect();
         Ok(FoundText { width: image.width(), height: image.height(), words })
@@ -142,7 +136,7 @@ pub async fn trace_card_text(path: String, words: Vec<Vec<ImagePoint>>) -> Resul
     off_thread(move || {
         let boxes = words.iter().map(|corners| to_corners(corners)).collect::<Result<Vec<_>, _>>()?;
         let image = open_image(&path)?;
-        let traced = card_text::trace_words(&image, &boxes, &Settings::default())
+        let traced = card_text::trace_regions(&image, &boxes, &Settings::default())
             .into_iter()
             .map(|strokes| strokes.into_iter().map(to_traced).collect())
             .collect();
