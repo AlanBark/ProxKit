@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-    PATTERNS, areaFillPaths, areasAbove, defaultFill, getPattern, hatch, paramsWithDefaults, withPattern,
+    PATTERNS, areaFillPaths, areasAbove, defaultFill, fillInset, getPattern, hatch, paramsWithDefaults, withPattern,
 } from "./patterns";
 import { pointInRings } from "./geometry";
 import type { AreaShape, Point } from "./types";
@@ -95,6 +95,16 @@ describe("pattern registry", () => {
         }
     });
 
+    it("hatches new areas solid by default: level lines a fine pen's width apart", () => {
+        expect(defaultFill().params).toEqual({ spacing: 0.45, angle: 0 });
+        expect(defaultFill("crosshatch").params).toEqual({ spacing: 0.45, angle: 0 });
+        // Grids turn to 45 too; swirls flow along the card, and they and
+        // traces keep their own wider spacing, as they go no finer than 0.5.
+        for (const grid of ["polygon", "gears", "pcb"]) expect(defaultFill(grid).params.rotation).toBe(45);
+        expect(defaultFill("swirls").params).toMatchObject({ rotation: 0, spacing: 1 });
+        expect(defaultFill("pcb").params.spacing).toBe(1);
+    });
+
     it("keeps settings when switching pattern, so shared ones carry over", () => {
         const fill = withPattern({ type: "hatch", params: { spacing: 2.5, angle: 10 } }, "none");
         expect(fill.type).toBe("none");
@@ -112,6 +122,46 @@ describe("pattern registry", () => {
         expect(paramsWithDefaults(swirls, { spacing: 99 }).spacing).toBe(10);
         // A choice not on offer is its default.
         expect(paramsWithDefaults(getPattern("polygon")!, { sides: 5 }).sides).toBe(6);
+    });
+});
+
+describe("fill inset", () => {
+    const hatched = (inset?: number): AreaShape => ({ ...area([rectangle], "hatch", { spacing: 0.5, angle: 0 }), inset });
+
+    it("stops the fill that far inside the area's edge, all round", () => {
+        const paths = areaFillPaths(hatched(1));
+        expect(paths.length).toBeGreaterThan(0);
+        const points = paths.flat();
+        expect(Math.min(...points.map((p) => p.x))).toBeCloseTo(11, 2);
+        expect(Math.max(...points.map((p) => p.x))).toBeCloseTo(29, 2);
+        expect(Math.min(...points.map((p) => p.y))).toBeGreaterThanOrEqual(11 - 1e-6);
+        expect(Math.max(...points.map((p) => p.y))).toBeLessThanOrEqual(19 + 1e-6);
+        // Without one, it runs to the edge.
+        const full = areaFillPaths(hatched()).flat();
+        expect(Math.min(...full.map((p) => p.x))).toBeCloseTo(10, 2);
+    });
+
+    it("insets round holes and the areas on top as well", () => {
+        const holed: AreaShape = { ...area([rectangle, hole], "hatch", { spacing: 0.5, angle: 0 }), inset: 0.5 };
+        for (const path of areaFillPaths(holed)) {
+            const mid = midpoint(path);
+            // Nowhere within half a millimetre of the hole.
+            const inHole = mid.x > 14.5 && mid.x < 25.5 && mid.y > 11.5 && mid.y < 18.5;
+            expect(inHole).toBe(false);
+        }
+    });
+
+    it("fills nothing when the inset leaves nothing", () => {
+        // Rows 0.5 apart from y = 12 to 17.5 in what is left.
+        expect(areaFillPaths(hatched(2))).toHaveLength(12);
+        expect(areaFillPaths({ ...hatched(), rings: [[{ x: 10, y: 10 }, { x: 13, y: 10 }, { x: 13, y: 13 }, { x: 10, y: 13 }]], inset: 2 })).toEqual([]);
+    });
+
+    it("is none unless set, and kept in range", () => {
+        expect(fillInset(hatched())).toBe(0);
+        expect(fillInset(hatched(0.25))).toBe(0.25);
+        expect(fillInset(hatched(-1))).toBe(0);
+        expect(fillInset(hatched(99))).toBe(2);
     });
 });
 

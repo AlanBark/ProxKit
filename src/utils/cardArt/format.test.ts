@@ -109,6 +109,16 @@ describe("parseCardArt", () => {
         }))).toThrow(/image settings/);
     });
 
+    it("keeps an area's fill inset, and rejects one below nothing", () => {
+        const file = parseCardArt(edited((f) => {
+            ((f.shapes as Shape[])[0] as { inset: unknown }).inset = 0.25;
+        }));
+        expect(file.shapes[0]).toMatchObject({ inset: 0.25 });
+        expect(() => parseCardArt(edited((f) => {
+            ((f.shapes as Shape[])[0] as { inset: unknown }).inset = -1;
+        }))).toThrow(/damaged/);
+    });
+
     it("keeps image settings it does not know", () => {
         const file = parseCardArt(edited((f) => {
             ((f.shapes as Shape[])[0] as { adjust: unknown }).adjust = { lightness: 20, posterize: 4 };

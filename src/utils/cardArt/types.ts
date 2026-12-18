@@ -73,6 +73,12 @@ export interface AreaShape extends ShapeBase {
     /** Whether the boundary is drawn as well as the fill. */
     outline: boolean;
     /**
+     * How far inside the area's edge the fill stops, in mm - for a pen's
+     * line, which spreads half its width past where it is drawn. None if not
+     * given. The outline, if drawn, stays on the edge.
+     */
+    inset?: number;
+    /**
      * The colour it is shown in on the canvas, as a CSS hex colour. Areas of
      * one colour are saved to one DXF file.
      */

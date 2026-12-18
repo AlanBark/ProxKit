@@ -1,7 +1,7 @@
 import type { AreaFill, AreaShape, Point, Shape } from "./types";
 import { GEAR_FLANK_DEGREES, GEAR_TEETH, circuit, echoes, gears, honeycomb, swirls } from "./fills";
 import { shapePaths } from "./geometry";
-import { regionRings, visibleRegion } from "./regions";
+import { insetRegion, regionRings, visibleRegion } from "./regions";
 
 /**
  * Fill patterns for areas.
@@ -38,6 +38,7 @@ const MIN_SEGMENT_MM = 0.05;
 /** Guard against a pathological spacing producing an unbounded number of lines. */
 const MAX_ROWS = 5000;
 
+/** About a fine pen's line apart, so hatching is a solid fill. */
 const SPACING: PatternParam = {
     key: "spacing",
     label: "Line spacing",
@@ -45,9 +46,13 @@ const SPACING: PatternParam = {
     min: 0.2,
     max: 10,
     step: 0.05,
-    defaultValue: 1,
+    defaultValue: 0.45,
 };
 
+/** The flowing patterns' spacing: drawn as lines, not a fill, and no closer than half a millimetre. */
+const FLOW_SPACING: PatternParam = { ...SPACING, min: 0.5, defaultValue: 1 };
+
+/** Hatching's angle: level with the card unless turned. */
 const ANGLE: PatternParam = {
     key: "angle",
     label: "Angle",
@@ -55,14 +60,17 @@ const ANGLE: PatternParam = {
     min: -90,
     max: 90,
     step: 1,
-    defaultValue: 45,
+    defaultValue: 0,
 };
 
 /**
- * The angle grids and flows are turned to. Its own setting rather than the
- * hatching's angle, since these look their best square to the card.
+ * The angle grids are turned to - its own setting rather than the hatching's,
+ * as switching patterns carries settings across.
  */
-const ROTATION: PatternParam = { ...ANGLE, key: "rotation", defaultValue: 0 };
+const ROTATION: PatternParam = { ...ANGLE, key: "rotation", defaultValue: 45 };
+
+/** Which way the swirls' lines flow: along the card unless turned. */
+const FLOW: PatternParam = { ...ROTATION, label: "Flow", defaultValue: 0 };
 
 /** A different layout each value, for the patterns with chance in them. */
 const VARIATION: PatternParam = {
@@ -312,20 +320,32 @@ export const PATTERNS: readonly PatternDefinition[] = [
         id: "swirls",
         label: "Swirls",
         description: "Starry Night swirls: flowing lines curling round whirlpools",
-        params: [{ ...SPACING, min: 0.5 }, SWIRL_SIZE, { ...ROTATION, label: "Flow" }, VARIATION],
+        params: [FLOW_SPACING, SWIRL_SIZE, FLOW, VARIATION],
         generate: (rings, p) => swirls(rings, p.spacing, p.swirl, p.rotation, p.seed),
     },
     {
         id: "pcb",
         label: "PCB",
         description: "Circuit board traces, pads and vias",
-        params: [{ ...SPACING, label: "Trace spacing", min: 0.5 }, DENSITY, ROTATION, VARIATION],
+        params: [{ ...FLOW_SPACING, label: "Trace spacing" }, DENSITY, ROTATION, VARIATION],
         generate: (rings, p) => circuit(rings, p.spacing, p.density, p.rotation, p.seed),
     },
 ];
 
 /** What a new area is filled with. */
 export const DEFAULT_PATTERN = "hatch";
+
+/**
+ * How far inside an area's edge its fill stops, in mm: half the pen's line
+ * keeps a solid fill's ink inside the edge rather than spreading past it.
+ */
+export const FILL_INSET = { min: 0, max: 2, step: 0.05 } as const;
+
+/** An area's fill inset, kept in range; none if it has none. */
+export function fillInset(area: AreaShape): number {
+    const inset = area.inset;
+    return typeof inset === "number" && Number.isFinite(inset) ? Math.min(FILL_INSET.max, Math.max(0, inset)) : 0;
+}
 
 export function getPattern(id: string): PatternDefinition | undefined {
     return PATTERNS.find((pattern) => pattern.id === id);
@@ -407,7 +427,8 @@ const fills = new WeakMap<AreaShape, { covering: AreaShape[]; paths: Point[][] }
 /**
  * The pen paths that fill an area: across the part of it on the card and
  * not under any of `above`, the areas on top of it - each area keeps to its
- * own part of the card. Unknown patterns fill nothing.
+ * own part of the card - less its inset, all round that part's edge. Unknown
+ * patterns fill nothing.
  *
  * Kept for each version of the area, and worked out again only when it, or
  * the areas over it, change.
@@ -423,7 +444,9 @@ export function areaFillPaths(area: AreaShape, above: readonly AreaShape[] = [])
         return kept.paths;
     }
 
-    const rings = regionRings(visibleRegion(area, covering));
+    const region = visibleRegion(area, covering);
+    const inset = fillInset(area);
+    const rings = inset > 0 ? insetRegion(region, inset) : regionRings(region);
     const paths = rings.length === 0 ? [] : pattern.generate(rings, paramsWithDefaults(pattern, area.fill.params));
     fills.set(area, { covering, paths });
     return paths;

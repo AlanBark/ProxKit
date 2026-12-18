@@ -124,7 +124,7 @@ export function createArea(ring: Vertex[], shapes: Shape[]): AreaShape {
         name: nextShapeName("Area", shapes),
         rings: [ring],
         fill: defaultFill(),
-        outline: true,
+        outline: false,
         colour: nextAreaColour(shapes),
     };
 }

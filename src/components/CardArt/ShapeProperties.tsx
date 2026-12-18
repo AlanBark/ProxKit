@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { Button, Input, Select, SelectItem, Slider, Switch } from "@heroui/react";
 import { Activity, Blend, BringToFront, EyeOff, Moon, RotateCcw, Scissors, SendToBack, Spline, Sun, Trash2 } from "lucide-react";
 import { useCardArtStore } from "../../stores/cardArtStore";
-import { PATTERNS, getPattern, paramsWithDefaults, withPattern } from "../../utils/cardArt/patterns";
+import { FILL_INSET, PATTERNS, fillInset, getPattern, paramsWithDefaults, withPattern } from "../../utils/cardArt/patterns";
 import {
     ADJUSTMENTS, ADJUST_MAX, ADJUST_MIN, LIGHTNESS, adjustValue, changesImage, stepLightness,
     withAdjustment, withImageAdjust,
@@ -128,6 +128,34 @@ function PenControls({ area, update, previewChange }: { area: AreaShape } & Chan
                     onChangeEnd={() => endPreview()}
                 />
             )))}
+
+            {pattern && pattern.id !== "none" && (
+                <div className="flex flex-col gap-1">
+                    <Slider
+                        size="sm"
+                        label="Inset"
+                        minValue={FILL_INSET.min}
+                        maxValue={FILL_INSET.max}
+                        step={FILL_INSET.step}
+                        value={fillInset(area)}
+                        getValue={(value) => formatValue(Array.isArray(value) ? value[0] : value, FILL_INSET.step, "mm")}
+                        onChange={(value) => {
+                            const inset = Array.isArray(value) ? value[0] : value;
+                            previewChange(forArea((a) => {
+                                // None at 0, as an area that never had one.
+                                const next: AreaShape = { ...a, inset };
+                                if (inset <= 0) delete next.inset;
+                                return next;
+                            }));
+                        }}
+                        onChangeEnd={() => endPreview()}
+                    />
+                    <span className="text-xs opacity-60">
+                        Stops the fill this far inside the edge. Half your pen's line keeps a
+                        solid fill's ink inside the area.
+                    </span>
+                </div>
+            )}
 
             <Switch
                 size="sm"

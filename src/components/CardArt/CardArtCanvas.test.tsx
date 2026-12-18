@@ -82,7 +82,8 @@ describe("CardArtCanvas", () => {
         click(10.1, 10.1);
 
         const [area] = store().shapes;
-        expect(area).toMatchObject({ kind: "area", name: "Area 1", outline: true });
+        // New areas are filled, not outlined, unless asked.
+        expect(area).toMatchObject({ kind: "area", name: "Area 1", outline: false });
         expect(area.kind === "area" && area.rings).toEqual([[
             { x: 10, y: 10 }, { x: 30, y: 10 }, { x: 30, y: 20 },
         ]]);

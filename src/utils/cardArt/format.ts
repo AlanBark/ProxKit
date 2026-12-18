@@ -136,6 +136,7 @@ function checkShape(value: unknown, index: number): void {
         }
         if (typeof value.outline !== "boolean") throw damaged(where);
         if (value.colour !== undefined && typeof value.colour !== "string") throw damaged(where);
+        if (value.inset !== undefined && !(typeof value.inset === "number" && value.inset >= 0)) throw damaged(where);
         if (value.adjust !== undefined && !isNumberRecord(value.adjust)) {
             throw damaged(`the image settings of ${where}`);
         }

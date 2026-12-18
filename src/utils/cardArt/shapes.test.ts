@@ -82,6 +82,8 @@ describe("area colours", () => {
         const second = createArea([{ x: 0, y: 0 }, { x: 5, y: 0 }, { x: 5, y: 5 }], [first]);
         expect(first.colour).toBe(AREA_COLOURS[0]);
         expect(second.colour).toBe(AREA_COLOURS[1]);
+        // Filled, without an outline, until asked for one.
+        expect(first.outline).toBe(false);
         // Once all are used, the least used comes round again.
         const all = AREA_COLOURS.map((colour, i) => ({ ...first, id: `${i}`, colour }));
         expect(nextAreaColour([...all, { ...first, id: "x", colour: AREA_COLOURS[0] }])).toBe(AREA_COLOURS[1]);
