@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { Button, Input, Select, SelectItem, Slider, Switch } from "@heroui/react";
-import { Activity, Blend, EyeOff, Moon, RotateCcw, Scissors, Spline, Sun, Trash2 } from "lucide-react";
+import { Activity, Blend, BringToFront, EyeOff, Moon, RotateCcw, Scissors, SendToBack, Spline, Sun, Trash2 } from "lucide-react";
 import { useCardArtStore } from "../../stores/cardArtStore";
 import { PATTERNS, getPattern, paramsWithDefaults, withPattern } from "../../utils/cardArt/patterns";
 import {
@@ -25,7 +25,9 @@ function forArea(change: (area: AreaShape) => AreaShape): ShapeChange {
 
 function formatValue(value: number, step: number, unit: string): string {
     const decimals = step >= 1 ? 0 : step >= 0.1 ? 1 : 2;
-    return `${value.toFixed(decimals)}${unit === "°" ? "°" : ` ${unit}`}`;
+    const number = value.toFixed(decimals);
+    if (unit === "") return number;
+    return unit === "°" || unit === "%" ? `${number}${unit}` : `${number} ${unit}`;
 }
 
 function formatPercent(value: number): string {
@@ -81,7 +83,32 @@ function PenControls({ area, update, previewChange }: { area: AreaShape } & Chan
                 ))}
             </Select>
 
-            {pattern?.params.map((param) => (
+            {pattern?.params.map((param) => (param.options ? (
+                <Select
+                    key={param.key}
+                    label={param.label}
+                    size="sm"
+                    variant="flat"
+                    radius="sm"
+                    labelPlacement="outside"
+                    selectedKeys={new Set([String(params[param.key])])}
+                    disallowEmptySelection
+                    onSelectionChange={(keys) => {
+                        if (keys === "all") return;
+                        const [key] = Array.from(keys);
+                        if (key === undefined) return;
+                        update(forArea((a) => ({
+                            ...a,
+                            fill: { ...a.fill, params: { ...a.fill.params, [param.key]: Number(key) } },
+                        })));
+                    }}
+                    classNames={{ trigger: "cursor-pointer" }}
+                >
+                    {param.options.map((option) => (
+                        <SelectItem key={String(option.value)}>{option.label}</SelectItem>
+                    ))}
+                </Select>
+            ) : (
                 <Slider
                     key={param.key}
                     size="sm"
@@ -100,7 +127,7 @@ function PenControls({ area, update, previewChange }: { area: AreaShape } & Chan
                     }}
                     onChangeEnd={() => endPreview()}
                 />
-            ))}
+            )))}
 
             <Switch
                 size="sm"
@@ -306,6 +333,47 @@ function ColourPicker({ area, update }: { area: AreaShape; update: (change: Shap
     );
 }
 
+/**
+ * Where an area sits in the stack. An area on top keeps any overlap with
+ * those under it, so this is how to choose which pattern fills it.
+ */
+function OrderControls({ area }: { area: AreaShape }) {
+    const arrange = useCardArtStore((state) => state.arrange);
+    const areas = useCardArtStore((state) => state.shapes).filter((s) => s.kind === "area" && !s.hidden);
+    const atFront = areas[areas.length - 1]?.id === area.id;
+    const atBack = areas[0]?.id === area.id;
+    return (
+        <div className="flex flex-col gap-1">
+            <div className="flex gap-2">
+                <Button
+                    size="sm"
+                    radius="sm"
+                    variant="ghost"
+                    startContent={<BringToFront className="w-4 h-4" />}
+                    isDisabled={atFront}
+                    onPress={() => arrange("front")}
+                >
+                    Bring to front
+                </Button>
+                <Button
+                    size="sm"
+                    radius="sm"
+                    variant="ghost"
+                    startContent={<SendToBack className="w-4 h-4" />}
+                    isDisabled={atBack}
+                    onPress={() => arrange("back")}
+                >
+                    Send to back
+                </Button>
+            </div>
+            <span className="text-xs opacity-60">
+                Where areas overlap, the one on top is filled and the one under it is not
+                (Ctrl+Shift+] and Ctrl+Shift+[).
+            </span>
+        </div>
+    );
+}
+
 /** Settings for the selected shape. */
 export function ShapeProperties({ shape }: { shape: Shape }) {
     const commit = useCardArtStore((state) => state.commit);
@@ -335,6 +403,7 @@ export function ShapeProperties({ shape }: { shape: Shape }) {
                 <>
                     <ColourPicker area={shape} update={update} />
                     <PenControls area={shape} update={update} previewChange={previewChange} />
+                    <OrderControls area={shape} />
                     <ImageControls area={shape} update={update} previewChange={previewChange} />
                 </>
             )}

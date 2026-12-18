@@ -1,6 +1,7 @@
-import type { AreaFill, AreaShape, Point } from "./types";
-import { clipToConvex } from "./card";
+import type { AreaFill, AreaShape, Point, Shape } from "./types";
+import { circuit, echoes, gears, honeycomb, swirls } from "./fills";
 import { shapePaths } from "./geometry";
+import { regionRings, visibleRegion } from "./regions";
 
 /**
  * Fill patterns for areas.
@@ -19,6 +20,8 @@ export interface PatternParam {
     max: number;
     step: number;
     defaultValue: number;
+    /** A choice between these values, by name, rather than a range to slide along. */
+    options?: { value: number; label: string }[];
 }
 
 export interface PatternDefinition {
@@ -54,6 +57,96 @@ const ANGLE: PatternParam = {
     step: 1,
     defaultValue: 45,
 };
+
+/**
+ * The angle grids and flows are turned to. Its own setting rather than the
+ * hatching's angle, since these look their best square to the card.
+ */
+const ROTATION: PatternParam = { ...ANGLE, key: "rotation", defaultValue: 0 };
+
+/** A different layout each value, for the patterns with chance in them. */
+const VARIATION: PatternParam = {
+    key: "seed",
+    label: "Variation",
+    unit: "",
+    min: 1,
+    max: 100,
+    step: 1,
+    defaultValue: 1,
+};
+
+const TILE_SHAPE: PatternParam = {
+    key: "sides",
+    label: "Shape",
+    unit: "",
+    min: 3,
+    max: 6,
+    step: 1,
+    defaultValue: 6,
+    options: [
+        { value: 6, label: "Hexagons" },
+        { value: 4, label: "Squares" },
+        { value: 3, label: "Triangles" },
+    ],
+};
+
+const TILE_SIZE: PatternParam = {
+    key: "size",
+    label: "Size",
+    unit: "mm",
+    // Smaller, and a pen's line fills the tile.
+    min: 1,
+    max: 20,
+    step: 0.1,
+    defaultValue: 3,
+};
+
+const GEAR_SIZE: PatternParam = {
+    key: "gearSize",
+    label: "Gear size",
+    unit: "mm",
+    // Smaller, and the teeth are finer than a pen can draw.
+    min: 5,
+    max: 30,
+    step: 0.5,
+    defaultValue: 8,
+};
+
+const SWIRL_SIZE: PatternParam = {
+    key: "swirl",
+    label: "Swirl size",
+    unit: "mm",
+    min: 3,
+    max: 40,
+    step: 0.5,
+    defaultValue: 12,
+};
+
+const DENSITY: PatternParam = {
+    key: "density",
+    label: "Density",
+    unit: "%",
+    min: 10,
+    max: 100,
+    step: 5,
+    defaultValue: 60,
+};
+
+/**
+ * Regular polygons that tile the plane: hexagons `size` across their flats,
+ * squares `size` on a side, or equilateral triangles `size` on a side. Squares
+ * and triangles are lines right across - two sets, and three at 60° through
+ * shared points - so the pen draws long strokes rather than each tile.
+ */
+export function tiling(rings: Point[][], sides: number, size: number, angleDegrees: number): Point[][] {
+    if (!(size > 0)) return [];
+    if (sides === 4) return [...hatch(rings, size, angleDegrees), ...hatch(rings, size, angleDegrees + 90)];
+    if (sides === 3) {
+        const height = (size * Math.sqrt(3)) / 2;
+        return [0, 60, 120].flatMap((turn) => hatch(rings, height, angleDegrees + turn));
+    }
+    return honeycomb(rings, size, angleDegrees);
+}
 
 /**
  * Cosine and sine of an angle in degrees, exact at multiples of 90°.
@@ -170,6 +263,41 @@ export const PATTERNS: readonly PatternDefinition[] = [
             ...hatch(rings, p.spacing, p.angle + 90),
         ],
     },
+    {
+        id: "outline",
+        label: "Outline",
+        description: "Echoes of the area's edge, working inwards",
+        params: [SPACING],
+        generate: (rings, p) => echoes(rings, p.spacing),
+    },
+    {
+        id: "polygon",
+        label: "Polygon",
+        description: "Tiled hexagons, squares or triangles",
+        params: [TILE_SHAPE, TILE_SIZE, ROTATION],
+        generate: (rings, p) => tiling(rings, p.sides, p.size, p.rotation),
+    },
+    {
+        id: "gears",
+        label: "Gears",
+        description: "Alternating interlocked gears of 2 sizes",
+        params: [GEAR_SIZE, ROTATION],
+        generate: (rings, p) => gears(rings, p.gearSize, p.rotation),
+    },
+    {
+        id: "swirls",
+        label: "Swirls",
+        description: "Starry Night swirls: flowing lines curling round whirlpools",
+        params: [{ ...SPACING, min: 0.5 }, SWIRL_SIZE, { ...ROTATION, label: "Flow" }, VARIATION],
+        generate: (rings, p) => swirls(rings, p.spacing, p.swirl, p.rotation, p.seed),
+    },
+    {
+        id: "pcb",
+        label: "PCB",
+        description: "Circuit board traces, pads and vias",
+        params: [{ ...SPACING, label: "Trace spacing", min: 0.5 }, DENSITY, ROTATION, VARIATION],
+        generate: (rings, p) => circuit(rings, p.spacing, p.density, p.rotation, p.seed),
+    },
 ];
 
 /** What a new area is filled with. */
@@ -179,7 +307,11 @@ export function getPattern(id: string): PatternDefinition | undefined {
     return PATTERNS.find((pattern) => pattern.id === id);
 }
 
-/** A pattern's settings with anything missing or unreadable at its default. */
+/**
+ * A pattern's settings with anything missing or unreadable at its default,
+ * and anything out of range - carried over from another pattern, say - brought
+ * into it.
+ */
 export function paramsWithDefaults(
     pattern: PatternDefinition,
     params: Record<string, number>
@@ -187,9 +319,13 @@ export function paramsWithDefaults(
     const result: Record<string, number> = {};
     for (const param of pattern.params) {
         const value = params[param.key];
-        result[param.key] = typeof value === "number" && Number.isFinite(value)
-            ? value
-            : param.defaultValue;
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+            result[param.key] = param.defaultValue;
+        } else if (param.options) {
+            result[param.key] = param.options.some((option) => option.value === value) ? value : param.defaultValue;
+        } else {
+            result[param.key] = Math.min(param.max, Math.max(param.min, value));
+        }
     }
     return result;
 }
@@ -211,12 +347,69 @@ export function withPattern(fill: AreaFill, type: string): AreaFill {
     return { type, params: { ...fill.params, ...paramsWithDefaults(pattern, fill.params) } };
 }
 
+interface Box {
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+}
+
+const boxes = new WeakMap<AreaShape, Box>();
+
+/** An area's bounding box, worked out once for each version of it. */
+function boxOf(area: AreaShape): Box {
+    let box = boxes.get(area);
+    if (!box) {
+        box = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+        for (const ring of shapePaths(area)) {
+            for (const p of ring) {
+                box.minX = Math.min(box.minX, p.x);
+                box.minY = Math.min(box.minY, p.y);
+                box.maxX = Math.max(box.maxX, p.x);
+                box.maxY = Math.max(box.maxY, p.y);
+            }
+        }
+        boxes.set(area, box);
+    }
+    return box;
+}
+
+function boxesMeet(a: Box, b: Box): boolean {
+    return a.minX <= b.maxX && b.minX <= a.maxX && a.minY <= b.maxY && b.minY <= a.maxY;
+}
+
+const fills = new WeakMap<AreaShape, { covering: AreaShape[]; paths: Point[][] }>();
+
 /**
- * The pen paths that fill an area - on the card only: past its edge the pen
- * would be drawing on the mat. Unknown patterns fill nothing.
+ * The pen paths that fill an area: across the part of it on the card and
+ * not under any of `above`, the areas on top of it - each area keeps to its
+ * own part of the card. Unknown patterns fill nothing.
+ *
+ * Kept for each version of the area, and worked out again only when it, or
+ * the areas over it, change.
  */
-export function areaFillPaths(area: AreaShape): Point[][] {
+export function areaFillPaths(area: AreaShape, above: readonly AreaShape[] = []): Point[][] {
     const pattern = getPattern(area.fill.type);
-    if (!pattern) return [];
-    return clipToConvex(pattern.generate(shapePaths(area), paramsWithDefaults(pattern, area.fill.params)));
+    if (!pattern || pattern.id === "none") return [];
+
+    const box = boxOf(area);
+    const covering = above.filter((other) => other !== area && boxesMeet(box, boxOf(other)));
+    const kept = fills.get(area);
+    if (kept && kept.covering.length === covering.length && kept.covering.every((other, i) => other === covering[i])) {
+        return kept.paths;
+    }
+
+    const rings = regionRings(visibleRegion(area, covering));
+    const paths = rings.length === 0 ? [] : pattern.generate(rings, paramsWithDefaults(pattern, area.fill.params));
+    fills.set(area, { covering, paths });
+    return paths;
+}
+
+/**
+ * The areas on top of each area, by its id: the visible areas after it in
+ * the list, as the canvas draws them and the pen keeps them apart.
+ */
+export function areasAbove(shapes: readonly Shape[]): Map<string, AreaShape[]> {
+    const areas = shapes.filter((shape): shape is AreaShape => shape.kind === "area" && !shape.hidden);
+    return new Map(areas.map((area, i) => [area.id, areas.slice(i + 1)]));
 }

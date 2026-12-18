@@ -80,6 +80,24 @@ describe("generateCardArtDxf", () => {
         expect(paths.indexOf(outline[0])).toBe(paths.length - 1);
     });
 
+    it("fills an area only where the areas on top of it leave it showing, as the canvas does", () => {
+        // A box drawn after, over the right half.
+        const over: AreaShape = {
+            ...box,
+            id: "b",
+            rings: [[{ x: 20, y: 5 }, { x: 40, y: 5 }, { x: 40, y: 25 }, { x: 20, y: 25 }]],
+            fill: { type: "none", params: {} },
+        };
+        const fill = polylines(dxfOf([box, over])).filter((p) => p.layer === CARD_ART_LAYERS.areaFill);
+        expect(fill.length).toBeGreaterThan(0);
+        for (const path of fill) {
+            for (const p of path.points) expect(p.x).toBeLessThanOrEqual(20 + 1e-6);
+        }
+        // Hidden, it covers nothing.
+        const uncovered = polylines(dxfOf([box, { ...over, hidden: true }])).filter((p) => p.layer === CARD_ART_LAYERS.areaFill);
+        expect(Math.max(...uncovered.flatMap((path) => path.points.map((p) => p.x)))).toBeCloseTo(30);
+    });
+
     it("leaves out the outline when the area does not draw one", () => {
         const paths = polylines(dxfOf([{ ...box, outline: false }]));
         expect(paths.some((p) => p.layer === CARD_ART_LAYERS.areaOutline)).toBe(false);

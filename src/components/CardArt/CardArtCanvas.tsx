@@ -17,13 +17,13 @@ import {
     nearestSegment, pullHandles, pullVertexHandles, removeVertex, roundPoint, setVertexSmooth, shapeData, shapePaths,
     shapeRings, shapesInside, splitSegment, translateShape,
 } from "../../utils/cardArt/geometry";
-import { areaFillPaths } from "../../utils/cardArt/patterns";
+import { areaFillPaths, areasAbove } from "../../utils/cardArt/patterns";
 import { AREA_COLOURS, areaColours } from "../../utils/cardArt/shapes";
 import { adjustmentMatrix, changesImage, matrixValues } from "../../utils/cardArt/adjust";
 import { adjustingAreas } from "../../utils/cardArt/renderImage";
 import { createArea, createLine } from "../../utils/cardArt/shapes";
 import {
-    MIN_AREA_POINTS, MIN_LINE_POINTS, type HandleSide, type Point, type Shape, type Vertex, type VertexRef,
+    MIN_AREA_POINTS, MIN_LINE_POINTS, type AreaShape, type HandleSide, type Point, type Shape, type Vertex, type VertexRef,
 } from "../../utils/cardArt/types";
 
 const CARD_WIDTH = CARD_DIMENSIONS.width;
@@ -242,17 +242,23 @@ function SelectionBox({ corners: [a, b] }: { corners: [Point, Point] }) {
     );
 }
 
+/** No areas on top. */
+const NOTHING_ABOVE: AreaShape[] = [];
+
 /**
  * One shape as it will be drawn: fill and outline at pen width, plus a faint
  * tint (areas) or a wide invisible stroke (lines) to click on. Areas are each
- * shown in their own `colour`.
+ * shown in their own `colour`, filled only where the areas `above` them leave
+ * them showing.
  */
-const ShapeView = memo(function ShapeView({ shape, selected, colour }: {
+const ShapeView = memo(function ShapeView({ shape, selected, colour, above }: {
     shape: Shape;
     selected: boolean;
     colour: string;
+    above: AreaShape[];
 }) {
-    const fill = useMemo(() => (shape.kind === "area" ? areaFillPaths(shape) : []), [shape]);
+    const fill = useMemo(() => (shape.kind === "area" ? areaFillPaths(shape, above) : []), [shape, above]);
+    const fillData = useMemo(() => fill.map((segment) => polylineData(segment, false)).join(""), [fill]);
     // Drawn as the curves they are, not flattened.
     const outline = useMemo(() => shapeData(shape), [shape]);
 
@@ -272,9 +278,9 @@ const ShapeView = memo(function ShapeView({ shape, selected, colour }: {
                     clipPath={`url(#${CLIP_ID})`}
                     data-shape={shape.id}
                 />
-                {fill.length > 0 && (
+                {fillData && (
                     <path
-                        d={fill.map((segment) => polylineData(segment, false)).join("")}
+                        d={fillData}
                         fill="none"
                         stroke={colour}
                         strokeWidth={PEN_PREVIEW_MM}
@@ -657,6 +663,7 @@ export function CardArtCanvas() {
     const endPreview = useCardArtStore((s) => s.endPreview);
     const undo = useCardArtStore((s) => s.undo);
     const createBackground = useCardArtStore((s) => s.createBackground);
+    const arrange = useCardArtStore((s) => s.arrange);
     const redo = useCardArtStore((s) => s.redo);
 
     const reviewStatus = useTextReviewStore((s) => s.status);
@@ -677,6 +684,7 @@ export function CardArtCanvas() {
     const imageFailed = !!imageUrl && failedUrl === imageUrl;
     const layers = useMemo(() => adjustedLayers(shapes), [shapes]);
     const colours = useMemo(() => areaColours(shapes), [shapes]);
+    const above = useMemo(() => areasAbove(shapes), [shapes]);
     const hiddenCount = shapes.filter((shape) => shape.hidden).length;
 
     const activeView = view ?? (size && size.width > 0 && size.height > 0
@@ -892,6 +900,14 @@ export function CardArtCanvas() {
             if (mod && key.toLowerCase() === "y") {
                 event.preventDefault();
                 redoStep();
+                return;
+            }
+            // Ctrl+Shift+] and [, as in Photoshop and Illustrator; by the key's
+            // place, since Shift turns them into braces on some layouts.
+            if (mod && event.shiftKey && (event.code === "BracketRight" || event.code === "BracketLeft")) {
+                if (tool !== "select") return;
+                event.preventDefault();
+                arrange(event.code === "BracketRight" ? "front" : "back");
                 return;
             }
             if (mod && key.toLowerCase() === "a" && (tool === "text" || tool === "select")) {
@@ -1412,6 +1428,7 @@ export function CardArtCanvas() {
                                 shape={shape}
                                 selected={chosen.has(shape.id)}
                                 colour={colours.get(shape.id) ?? AREA_COLOURS[0]}
+                                above={above.get(shape.id) ?? NOTHING_ABOVE}
                             />
                         ))}
 

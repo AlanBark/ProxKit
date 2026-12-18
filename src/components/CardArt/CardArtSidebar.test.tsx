@@ -72,6 +72,28 @@ describe("CardArtSidebar", () => {
         expect(store().shapes[0]).toEqual(frame);
     });
 
+    it("offers a choice of tile for the polygon fill, and sliders for the rest", () => {
+        act(() => store().commit((list) => list.map((shape) => (
+            shape.kind === "area" ? { ...shape, fill: { type: "polygon", params: {} } } : shape
+        ))));
+        renderSidebar();
+        expect(screen.getAllByText("Hexagons").length).toBeGreaterThan(0);
+        expect(screen.getByText("Size")).toBeTruthy();
+        expect(screen.queryByText("Line spacing")).toBeNull();
+    });
+
+    it("brings the selected area to the front, and sends it to the back", () => {
+        const other: AreaShape = { ...frame, id: "other", name: "Other" };
+        act(() => store().commit((list) => [...list, other]));
+        renderSidebar();
+        // Under the other area, so it can come forward but not go back.
+        expect(screen.getByText("Send to back").closest("button")!.hasAttribute("disabled")).toBe(true);
+        fireEvent.click(screen.getByText("Bring to front"));
+        expect(store().shapes.map((shape) => shape.id)).toEqual(["other", "frame"]);
+        fireEvent.click(screen.getByText("Send to back"));
+        expect(store().shapes.map((shape) => shape.id)).toEqual(["frame", "other"]);
+    });
+
     it("cannot save an image before the card has one", () => {
         renderSidebar();
         expect(screen.getByText("Save Image").closest("button")!.hasAttribute("disabled")).toBe(true);

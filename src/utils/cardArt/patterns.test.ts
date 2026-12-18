@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-    PATTERNS, areaFillPaths, defaultFill, hatch, withPattern,
+    PATTERNS, areaFillPaths, areasAbove, defaultFill, getPattern, hatch, paramsWithDefaults, withPattern,
 } from "./patterns";
 import { pointInRings } from "./geometry";
 import type { AreaShape, Point } from "./types";
@@ -103,5 +103,52 @@ describe("pattern registry", () => {
 
     it("falls back to defaults for missing settings", () => {
         expect(areaFillPaths(area([rectangle], "hatch", {})).length).toBeGreaterThan(0);
+    });
+
+    it("brings settings carried over from another pattern into range", () => {
+        const swirls = getPattern("swirls")!;
+        // Hatching goes finer than swirls do.
+        expect(paramsWithDefaults(swirls, { spacing: 0.2 }).spacing).toBe(0.5);
+        expect(paramsWithDefaults(swirls, { spacing: 99 }).spacing).toBe(10);
+        // A choice not on offer is its default.
+        expect(paramsWithDefaults(getPattern("polygon")!, { sides: 5 }).sides).toBe(6);
+    });
+});
+
+describe("areas on top", () => {
+    const top = (id: string, ring: Point[], hidden = false): AreaShape =>
+        ({ id, kind: "area", name: id, rings: [ring], fill: { type: "none", params: {} }, outline: true, hidden });
+
+    it("fill only the part of an area not under them", () => {
+        const under = area([rectangle], "hatch", { spacing: 0.5, angle: 0 });
+        const over = top("b", hole);
+        const lines = areaFillPaths(under, [over]);
+        expect(lines.length).toBeGreaterThan(0);
+        for (const l of lines) {
+            const mid = midpoint(l);
+            expect(pointInRings(mid, [rectangle]) && !pointInRings(mid, [hole])).toBe(true);
+        }
+        // Not under anything, it is filled right across.
+        expect(areaFillPaths(under).some((l) => pointInRings(midpoint(l), [hole]))).toBe(true);
+    });
+
+    it("are the visible areas after each one, as they are drawn", () => {
+        const a = area([rectangle], "hatch", {});
+        const b = top("b", hole);
+        const hidden = top("c", hole, true);
+        const above = areasAbove([a, { id: "l", kind: "line", name: "l", points: [], closed: false }, b, hidden]);
+        expect(above.get("a")).toEqual([b]);
+        expect(above.get("b")).toEqual([]);
+        expect(above.has("c")).toBe(false);
+    });
+
+    it("keep the pen on the card", () => {
+        const wide = area([[{ x: -20, y: 10 }, { x: 90, y: 10 }, { x: 90, y: 20 }, { x: -20, y: 20 }]], "hatch", { spacing: 1, angle: 0 });
+        for (const l of areaFillPaths(wide)) {
+            for (const p of l) {
+                expect(p.x).toBeGreaterThanOrEqual(-1e-6);
+                expect(p.x).toBeLessThanOrEqual(63 + 1e-6);
+            }
+        }
     });
 });

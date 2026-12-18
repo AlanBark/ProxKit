@@ -72,6 +72,11 @@ interface CardArtState extends CardArtDocument {
      * leave out.
      */
     createBackground: () => void;
+    /**
+     * Moves the selected shapes to the top or the bottom of the stack, in the
+     * order they were. An area on top keeps any overlap with those under it.
+     */
+    arrange: (where: "front" | "back") => void;
     undo: () => void;
     redo: () => void;
 }
@@ -149,6 +154,17 @@ export const useCardArtStore = create<CardArtState>((set, get) => ({
             return [...list.slice(0, at), background, ...list.slice(at)];
         });
         get().select(background.id);
+    },
+
+    arrange: (where) => {
+        const chosen = new Set(get().selectedIds);
+        if (chosen.size === 0) return;
+        get().commit((list) => {
+            const moving = list.filter((shape) => chosen.has(shape.id));
+            const staying = list.filter((shape) => !chosen.has(shape.id));
+            const next = where === "front" ? [...staying, ...moving] : [...moving, ...staying];
+            return next.every((shape, i) => shape === list[i]) ? list : next;
+        });
     },
 
     commit: (update) => {

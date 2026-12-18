@@ -350,6 +350,13 @@ describe("CardArtCanvas", () => {
         expect(store().selectedIds).toEqual([background.id]);
         pick(towerId, 30, 40);
         expect(store().selectedIds).toEqual([towerId]);
+
+        // Ctrl+Shift+[ sends it to the back and ] brings it to the front, by
+        // the keys' place - with Shift they type braces.
+        fireEvent.keyDown(svg, { key: "{", code: "BracketLeft", ctrlKey: true, shiftKey: true });
+        expect(store().shapes.map((shape) => shape.name)).toEqual(["Area 1", "Background 1"]);
+        fireEvent.keyDown(svg, { key: "}", code: "BracketRight", ctrlKey: true, shiftKey: true });
+        expect(store().shapes.map((shape) => shape.name)).toEqual(["Background 1", "Area 1"]);
     });
 
     it("shows each area in its own colour, and brings hidden shapes back", () => {

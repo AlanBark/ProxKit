@@ -102,3 +102,26 @@ describe("card art history", () => {
         expect(ids()).toEqual(["z"]);
     });
 });
+
+describe("stacking", () => {
+    beforeEach(() => store().reset());
+
+    it("brings the selected shapes to the front or sends them to the back, in their order, as one step", () => {
+        for (const id of ["a", "b", "c", "d"]) add(line(id));
+        store().selectShapes(["b", "c"]);
+        store().arrange("front");
+        expect(ids()).toEqual(["a", "d", "b", "c"]);
+        store().arrange("back");
+        expect(ids()).toEqual(["b", "c", "a", "d"]);
+        store().undo();
+        expect(ids()).toEqual(["a", "d", "b", "c"]);
+    });
+
+    it("records nothing when the shapes are already there", () => {
+        for (const id of ["a", "b"]) add(line(id));
+        store().select("b");
+        const before = store().past.length;
+        store().arrange("front");
+        expect(store().past.length).toBe(before);
+    });
+});

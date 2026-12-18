@@ -15,6 +15,7 @@
     "types:check": "npm run types:generate && git add -A -N src/types/generated && git diff --exit-code src/types/generated"
   },
   "dependencies": {
+    "@countertype/clipper2-ts": "^1.5.4",
     "@heroui/react": "^2.8.5",
     "@tailwindcss/vite": "^4.1.16",
     "@tauri-apps/api": "~2.9.1",
@@ -26,7 +27,6 @@
     "jspdf": "github:AlanBark/jsPDF",
     "lucide-react": "^0.469.0",
     "pdf-lib": "^1.17.1",
-    "polygon-clipping": "^0.15.7",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "react-router": "^7.10.1",

@@ -1,6 +1,6 @@
 import { DXF_FOOTER, DXF_HEADER, MTG_CORNER_RADIUS, generateDxfRectangle } from "../pdf/dxfGenerator";
 import { canLoop, shapePaths } from "./geometry";
-import { areaFillPaths } from "./patterns";
+import { areaFillPaths, areasAbove } from "./patterns";
 import { MIN_AREA_POINTS, MIN_LINE_POINTS, type Point, type Shape } from "./types";
 
 /**
@@ -61,10 +61,12 @@ export function generateCardArtDxf(input: CardArtDxfInput): string {
     }
 
     // Areas before lines, matching the canvas: fill first, then its outline,
-    // so the pen finishes each area on a clean edge.
+    // so the pen finishes each area on a clean edge. Each fills only its own
+    // part of the card, out from under the areas on top of it.
+    const above = areasAbove(input.shapes);
     for (const shape of input.shapes) {
         if (shape.hidden || shape.kind !== "area") continue;
-        for (const path of areaFillPaths(shape)) {
+        for (const path of areaFillPaths(shape, above.get(shape.id))) {
             entities.push(polyline(path, false, CARD_ART_LAYERS.areaFill, cardHeight));
         }
         if (shape.outline) {
