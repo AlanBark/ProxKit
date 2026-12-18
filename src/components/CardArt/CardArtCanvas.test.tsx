@@ -178,20 +178,27 @@ describe("CardArtCanvas", () => {
         expect(store().selectedId).toBeNull();
     });
 
-    it("places curve points after C, and a single corner with Shift held", () => {
-        const { svg, click } = setup();
-        useTool("area");
-        fireEvent.keyDown(svg, { key: "c" });
-        expect(screen.getByRole("radio", { name: "Curve" }).getAttribute("aria-checked")).toBe("true");
-
+    it("places corners with a click and pulls out handles with a drag, as a pen tool does", () => {
+        const { svg, at, click } = setup();
+        useTool("line");
         click(10, 10);
-        click(30, 10);
-        click(30, 20, { shiftKey: true });
-        click(10, 20);
+        // Dragging on from a point pulls its handles out either side of it.
+        fireEvent.pointerDown(svg, { ...at(30, 10), button: 0, pointerId: 1 });
+        fireEvent.pointerMove(svg, { ...at(32, 10), pointerId: 1 });
+        fireEvent.pointerMove(svg, { ...at(34, 10), pointerId: 1 });
+        fireEvent.pointerUp(svg, { ...at(34, 10), button: 0, pointerId: 1 });
+        // With Alt, just the one ahead.
+        fireEvent.pointerDown(svg, { ...at(50, 20), button: 0, pointerId: 1 });
+        fireEvent.pointerMove(svg, { ...at(50, 23), pointerId: 1, altKey: true });
+        fireEvent.pointerUp(svg, { ...at(50, 23), button: 0, pointerId: 1 });
         fireEvent.keyDown(svg, { key: "Enter" });
 
-        const area = store().shapes[0];
-        expect(area.kind === "area" && area.rings[0].map((v) => !!v.smooth)).toEqual([true, true, false, true]);
+        const line = store().shapes[0];
+        expect(line.kind === "line" && line.points).toEqual([
+            { x: 10, y: 10 },
+            { x: 30, y: 10, handleIn: { x: -4, y: 0 }, handleOut: { x: 4, y: 0 }, smooth: true },
+            { x: 50, y: 20, handleOut: { x: 0, y: 3 } },
+        ]);
     });
 
     it("switches a point between corner and curve by double-clicking it, or with C", () => {
@@ -207,7 +214,10 @@ describe("CardArtCanvas", () => {
         expect(handle().tagName.toLowerCase()).toBe("rect");
         fireEvent.doubleClick(handle(), at(30, 10));
         const curved = store().shapes[0];
-        expect(curved.kind === "area" && curved.rings[0][1]).toEqual({ x: 30, y: 10, smooth: true });
+        const point = curved.kind === "area" ? curved.rings[0][1] : null;
+        expect(point).toMatchObject({ x: 30, y: 10, smooth: true });
+        // Made smooth, it gets handles to curve the path through it.
+        expect(point?.handleIn && point.handleOut).toBeTruthy();
         // Curve points are drawn round, corners square.
         expect(handle().tagName.toLowerCase()).toBe("circle");
 
@@ -277,25 +287,40 @@ describe("CardArtCanvas", () => {
         expect(point()).toEqual({ x: 35, y: 10 });
     });
 
-    it("offers straight or curve only while drawing", () => {
-        const { svg } = setup();
-        const picker = () => screen.queryByRole("radiogroup", { name: "Points" });
-        const checked = (name: string) => screen.getByRole("radio", { name }).getAttribute("aria-checked");
+    it("shows a chosen point's handles, and drags one round with the other in line", () => {
+        const { svg, at } = setup();
+        const bend: LineShape = {
+            id: "l",
+            kind: "line",
+            name: "Line 1",
+            closed: false,
+            points: [
+                { x: 10, y: 10 },
+                { x: 30, y: 10, handleIn: { x: -5, y: 0 }, handleOut: { x: 5, y: 0 }, smooth: true },
+                { x: 50, y: 10 },
+            ],
+        };
+        act(() => store().commit(() => [bend]));
+        act(() => store().select("l"));
+        expect(svg.querySelector("[data-handle]")).toBeNull();
 
-        expect(picker()).toBeNull();
+        fireEvent.pointerDown(svg.querySelector('[data-vertex="0:1"]')!, { ...at(30, 10), button: 0, pointerId: 1 });
+        fireEvent.pointerUp(svg, { ...at(30, 10), button: 0, pointerId: 1 });
+        expect(svg.querySelectorAll("[data-handle]")).toHaveLength(2);
 
-        useTool("line");
-        expect(picker()).not.toBeNull();
-        expect(checked("Straight")).toBe("true");
-        fireEvent.click(screen.getByRole("radio", { name: "Curve" }));
-        expect(checked("Curve")).toBe("true");
+        fireEvent.pointerDown(svg.querySelector('[data-handle="0:1:out"]')!, { ...at(35, 10), button: 0, pointerId: 1 });
+        fireEvent.pointerMove(svg, { ...at(32, 13), pointerId: 1 });
+        fireEvent.pointerMove(svg, { ...at(30, 15), pointerId: 1 });
+        fireEvent.pointerUp(svg, { ...at(30, 15), button: 0, pointerId: 1 });
+        const point = () => {
+            const shape = store().shapes[0];
+            return shape.kind === "line" ? shape.points[1] : null;
+        };
+        expect(point()).toEqual({ x: 30, y: 10, handleIn: { x: 0, y: -5 }, handleOut: { x: 0, y: 5 }, smooth: true });
 
-        // Gone with the drawing tool, and C has nothing to switch.
-        useTool("pan");
-        expect(picker()).toBeNull();
-        fireEvent.keyDown(svg, { key: "c" });
-        useTool("area");
-        expect(checked("Curve")).toBe("true");
+        // One step to undo.
+        fireEvent.keyDown(svg, { key: "z", ctrlKey: true });
+        expect(point()).toEqual(bend.points[1]);
     });
 
     it("cuts a hole with the toolbar's Hole tool, which needs an area selected", () => {
@@ -478,8 +503,8 @@ describe("CardArtCanvas", () => {
 
         const stroke = (x: number) => ({
             points: [
-                { x, y: 410, smooth: false },
-                { x: x + 50, y: 410, smooth: false },
+                { x, y: 410, handleIn: null, handleOut: null, smooth: false },
+                { x: x + 50, y: 410, handleIn: null, handleOut: null, smooth: false },
             ],
             closed: false,
         });
@@ -529,8 +554,9 @@ describe("CardArtCanvas", () => {
             expect(invoke).toHaveBeenLastCalledWith("trace_card_text", {
                 path: PATH,
                 words: [FOUND.words[0].corners, FOUND.words[2].corners],
-                // The pen's line in the image's pixels: 10 a mm here.
+                // The pen's line, and how far a path may stray, in the image's pixels: 10 a mm here.
                 penWidth: useTextReviewStore.getState().penWidth * 10,
+                deviation: useTextReviewStore.getState().deviation * 10,
             });
             expect(store().shapes.map((shape) => shape.name)).toEqual(["Text 1", "Text 2", "Text 3"]);
             expect(store().shapes[0]).toMatchObject({ kind: "line", points: [{ x: 8, y: 38 }, { x: 13, y: 38 }] });

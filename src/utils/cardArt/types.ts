@@ -13,16 +13,25 @@ export interface Point {
 }
 
 /**
- * A point a shape is traced through.
+ * An anchor of a path, as a pen tool places them.
  *
- * A curve point (`smooth`) bends the path through it without a kink; any other
- * point is a corner, and two corners side by side are joined by a straight
- * segment. Mixing them is what lets one path run straight along a frame and
- * then curve round a corner of it.
+ * The path runs from anchor to anchor. Each segment between two is a cubic
+ * Bezier curve shaped by their handles: the one the curve leaves an anchor
+ * along (`handleOut`) and the one it arrives along (`handleIn`), each held as
+ * an offset from its anchor in mm. A side with no handle leaves straight, so
+ * two anchors without handles facing each other are joined by a straight line.
+ *
+ * A smooth anchor keeps its two handles in line, so the path runs through it
+ * without a kink; any other is a corner, whose handles move on their own.
  */
 export interface Vertex extends Point {
+    handleIn?: Point;
+    handleOut?: Point;
     smooth?: boolean;
 }
+
+/** Which of an anchor's handles. */
+export type HandleSide = "in" | "out";
 
 /**
  * How an area is filled.

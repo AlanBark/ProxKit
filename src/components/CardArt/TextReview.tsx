@@ -1,7 +1,9 @@
 import { memo } from "react";
 import { Button, NumberInput, Spinner, Tooltip } from "@heroui/react";
 import { Trash2 } from "lucide-react";
-import { MAX_PEN_WIDTH, MIN_PEN_WIDTH, useTextReviewStore } from "../../stores/textReviewStore";
+import {
+    MAX_DEVIATION, MAX_PEN_WIDTH, MIN_DEVIATION, MIN_PEN_WIDTH, useTextReviewStore,
+} from "../../stores/textReviewStore";
 import { imageToCard, type ImageSize, type TextWord } from "../../utils/cardArt/cardText";
 import type { Point } from "../../utils/cardArt/types";
 import { Tip } from "./Tip";
@@ -83,6 +85,8 @@ export function TextReviewBar({ onTrace, onRetry, onCancel }: {
     const deleteSelected = useTextReviewStore((s) => s.deleteSelected);
     const penWidth = useTextReviewStore((s) => s.penWidth);
     const setPenWidth = useTextReviewStore((s) => s.setPenWidth);
+    const deviation = useTextReviewStore((s) => s.deviation);
+    const setDeviation = useTextReviewStore((s) => s.setDeviation);
 
     if (!status) return null;
     const cancel = (
@@ -94,7 +98,7 @@ export function TextReviewBar({ onTrace, onRetry, onCancel }: {
     );
 
     return (
-        <div className="flex flex-col items-start gap-1 p-1 rounded-lg bg-(--bg-surface) border border-(--border) backdrop-blur-md max-w-md">
+        <div className="flex flex-col items-start gap-1 p-1 rounded-lg bg-(--bg-surface) border border-(--border) backdrop-blur-md max-w-xl">
             <div role="toolbar" aria-label="Text" className="flex items-center gap-1">
                 {status === "finding" && (
                     <span className="flex items-center gap-2 px-2 text-sm">
@@ -144,6 +148,35 @@ export function TextReviewBar({ onTrace, onRetry, onCancel }: {
                                 className="w-28"
                                 isDisabled={status === "tracing"}
                                 startContent={<span className="text-default-500 text-xs pointer-events-none shrink-0">Pen</span>}
+                                endContent={<span className="text-default-400 text-xs pointer-events-none shrink-0">mm</span>}
+                            />
+                        </Tooltip>
+                        <Tooltip
+                            content={
+                                <Tip
+                                    name="Deviation"
+                                    note="How far a traced line may stray from the letter's centre line. Larger gives fewer points and smoother curves."
+                                />
+                            }
+                            placement="bottom"
+                            delay={400}
+                        >
+                            <NumberInput
+                                aria-label="Deviation"
+                                value={deviation}
+                                onValueChange={(value) => {
+                                    if (Number.isFinite(value)) setDeviation(value);
+                                }}
+                                minValue={MIN_DEVIATION}
+                                maxValue={MAX_DEVIATION}
+                                step={0.01}
+                                formatOptions={{ maximumFractionDigits: 3 }}
+                                size="sm"
+                                variant="flat"
+                                radius="sm"
+                                className="w-28"
+                                isDisabled={status === "tracing"}
+                                startContent={<span className="text-default-500 text-xs pointer-events-none shrink-0">±</span>}
                                 endContent={<span className="text-default-400 text-xs pointer-events-none shrink-0">mm</span>}
                             />
                         </Tooltip>

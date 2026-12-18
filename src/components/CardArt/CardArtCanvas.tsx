@@ -2,8 +2,7 @@ import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import type { PointerEvent as ReactPointerEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { Button, Tooltip } from "@heroui/react";
 import {
-    Activity, Contrast, Hand, Maximize, MousePointer2, PenLine, Pentagon, Redo2, ScanText, Scissors, Spline,
-    Undo2, ZoomIn, ZoomOut,
+    Contrast, Hand, Maximize, MousePointer2, PenLine, Pentagon, Redo2, ScanText, Scissors, Undo2, ZoomIn, ZoomOut,
 } from "lucide-react";
 import { useCardArtStore, type CardArtTool } from "../../stores/cardArtStore";
 import { useTextReviewStore } from "../../stores/textReviewStore";
@@ -14,16 +13,16 @@ import { tracedLines, wordsInRect } from "../../utils/cardArt/cardText";
 import { TextReviewBar, TextWordsLayer } from "./TextReview";
 import { Tip } from "./Tip";
 import {
-    addHole, curveCount, curvePath, distance, insertVertex, isClosed, isValidVertex, moveVertex,
-    nearestSegment, removeVertex, roundPoint, setVertexSmooth, shapePaths, shapeRings, shapesInside, translateShape,
-    withSmooth,
+    addHole, curveData, distance, handlePoint, isClosed, isValidVertex, makeVertex, moveHandle, moveVertex,
+    nearestSegment, pullHandles, pullVertexHandles, removeVertex, roundPoint, setVertexSmooth, shapeData, shapePaths,
+    shapeRings, shapesInside, splitSegment, translateShape,
 } from "../../utils/cardArt/geometry";
 import { areaFillPaths } from "../../utils/cardArt/patterns";
 import { adjustmentMatrix, changesImage, matrixValues } from "../../utils/cardArt/adjust";
 import { adjustingAreas } from "../../utils/cardArt/renderImage";
 import { createArea, createLine } from "../../utils/cardArt/shapes";
 import {
-    MIN_AREA_POINTS, MIN_LINE_POINTS, type Point, type Shape, type Vertex, type VertexRef,
+    MIN_AREA_POINTS, MIN_LINE_POINTS, type HandleSide, type Point, type Shape, type Vertex, type VertexRef,
 } from "../../utils/cardArt/types";
 
 const CARD_WIDTH = CARD_DIMENSIONS.width;
@@ -82,6 +81,38 @@ type Drag =
         moved: boolean;
     }
     | {
+        /** Dragging one of a point's handles. */
+        kind: "handle";
+        pointerId: number;
+        shapeId: string;
+        ref: VertexRef;
+        side: HandleSide;
+        offset: Point;
+        startX: number;
+        startY: number;
+        moved: boolean;
+    }
+    | {
+        /** Alt-dragging from a point: pulls new handles out of it. */
+        kind: "pull";
+        pointerId: number;
+        shapeId: string;
+        ref: VertexRef;
+        startX: number;
+        startY: number;
+        moved: boolean;
+    }
+    | {
+        /** Dragging on from a point just placed while drawing: pulls out its handles. */
+        kind: "place";
+        pointerId: number;
+        tool: CardArtTool;
+        index: number;
+        startX: number;
+        startY: number;
+        moved: boolean;
+    }
+    | {
         kind: "move";
         pointerId: number;
         /** The shapes being moved, as they were - all those selected, when one of them was grabbed. */
@@ -131,7 +162,8 @@ function clamp(value: number, min: number, max: number): number {
     return Math.min(max, Math.max(min, value));
 }
 
-function pathData(points: Point[], closed: boolean): string {
+/** SVG path data for straight lines through `points`. */
+function polylineData(points: Point[], closed: boolean): string {
     if (points.length === 0) return "";
     const [first, ...rest] = points;
     return `M${first.x} ${first.y}${rest.map((p) => `L${p.x} ${p.y}`).join("")}${closed ? "Z" : ""}`;
@@ -181,7 +213,7 @@ function adjustedLayers(shapes: Shape[]): AdjustedLayer[] {
         const y = Math.min(...ys);
         return {
             id: area.id,
-            d: rings.map((ring) => pathData(ring, true)).join(""),
+            d: shapeData(area),
             values: matrixValues(adjustmentMatrix(area.adjust)),
             box: { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y },
         };
@@ -215,11 +247,12 @@ function SelectionBox({ corners: [a, b] }: { corners: [Point, Point] }) {
  * tint (areas) or a wide invisible stroke (lines) to click on.
  */
 const ShapeView = memo(function ShapeView({ shape, selected }: { shape: Shape; selected: boolean }) {
-    const paths = useMemo(() => shapePaths(shape), [shape]);
     const fill = useMemo(() => (shape.kind === "area" ? areaFillPaths(shape) : []), [shape]);
+    // Drawn as the curves they are, not flattened.
+    const outline = useMemo(() => shapeData(shape), [shape]);
 
     if (shape.kind === "area") {
-        const boundary = paths.map((ring) => pathData(ring, true)).join("");
+        const boundary = outline;
         // An area that changes the image is left untinted, so what shows
         // through is what will print. It is still there to click on.
         const tint = changesImage(shape.adjust) ? 0 : selected ? 0.2 : 0.08;
@@ -234,7 +267,7 @@ const ShapeView = memo(function ShapeView({ shape, selected }: { shape: Shape; s
                 />
                 {fill.length > 0 && (
                     <path
-                        d={fill.map((segment) => pathData(segment, false)).join("")}
+                        d={fill.map((segment) => polylineData(segment, false)).join("")}
                         fill="none"
                         stroke={AREA_COLOUR}
                         strokeWidth={PEN_PREVIEW_MM}
@@ -268,7 +301,7 @@ const ShapeView = memo(function ShapeView({ shape, selected }: { shape: Shape; s
         );
     }
 
-    const d = pathData(paths[0] ?? [], shape.closed);
+    const d = outline;
     return (
         <g>
             {selected && (
@@ -308,7 +341,7 @@ const ShapeView = memo(function ShapeView({ shape, selected }: { shape: Shape; s
     );
 });
 
-/** A point drawn by its kind: a circle for a curve point, a square for a corner. */
+/** A point drawn by its kind: a circle for a smooth point, a square for a corner. */
 function VertexMark({ point, radius, fill, stroke, strokeWidth, strokeOpacity, vertexKey }: {
     point: Vertex;
     radius: number;
@@ -334,7 +367,48 @@ function VertexMark({ point, radius, fill, stroke, strokeWidth, strokeOpacity, v
     return <rect x={point.x - half} y={point.y - half} width={2 * half} height={2 * half} {...common} />;
 }
 
-/** Draggable points of the selected shape, a constant size on screen. */
+/** A handle of a point: a line out to a knob, which drags it if it has a key. */
+function HandleMark({ vertex, side, radius, handleKey }: {
+    vertex: Vertex;
+    side: HandleSide;
+    radius: number;
+    /** "ring:index:side", read back when it is pressed. */
+    handleKey?: string;
+}) {
+    const end = handlePoint(vertex, side);
+    if (!end) return null;
+    return (
+        <g>
+            <line
+                x1={vertex.x}
+                y1={vertex.y}
+                x2={end.x}
+                y2={end.y}
+                stroke={HANDLE_STROKE}
+                strokeWidth={1}
+                vectorEffect="non-scaling-stroke"
+                pointerEvents="none"
+            />
+            <circle
+                cx={end.x}
+                cy={end.y}
+                r={radius * 0.7}
+                fill={HANDLE_STROKE}
+                stroke="#ffffff"
+                strokeWidth={1}
+                vectorEffect="non-scaling-stroke"
+                data-handle={handleKey}
+                style={handleKey ? { cursor: "move" } : undefined}
+            />
+        </g>
+    );
+}
+
+/**
+ * Draggable points of the selected shape, a constant size on screen. As with
+ * a pen tool, the handles shown are the chosen point's, and its neighbours'
+ * that shape the segments either side of it.
+ */
 function Handles({ shape, scale, activeVertex }: {
     shape: Shape;
     scale: number;
@@ -343,25 +417,18 @@ function Handles({ shape, scale, activeVertex }: {
     const rings = shapeRings(shape);
     const closed = isClosed(shape);
     const radius = HANDLE_RADIUS / scale;
-    const hasCurves = curveCount(shape).curves > 0;
+
+    const shown: { ring: number; index: number; side: HandleSide }[] = [];
+    if (activeVertex) {
+        const { ring, index } = activeVertex;
+        const n = rings[ring].length;
+        shown.push({ ring, index, side: "in" }, { ring, index, side: "out" });
+        if (index > 0 || closed) shown.push({ ring, index: (index - 1 + n) % n, side: "out" });
+        if (index < n - 1 || closed) shown.push({ ring, index: (index + 1) % n, side: "in" });
+    }
 
     return (
         <g>
-            {/* Curves bend away from the straight line between points; show it,
-                so it is clear what the points are pulling on. */}
-            {hasCurves && rings.map((ring, r) => (
-                <path
-                    key={`guide-${r}`}
-                    d={pathData(ring, closed)}
-                    fill="none"
-                    stroke="#ffffff"
-                    strokeOpacity={0.5}
-                    strokeWidth={1}
-                    strokeDasharray="3 3"
-                    vectorEffect="non-scaling-stroke"
-                    pointerEvents="none"
-                />
-            ))}
             {rings.map((ring, r) => ring.map((point, i) => (
                 <VertexMark
                     key={`${r}:${i}`}
@@ -373,11 +440,23 @@ function Handles({ shape, scale, activeVertex }: {
                     vertexKey={`${r}:${i}`}
                 />
             )))}
+            {shown.map(({ ring, index, side }) => (
+                <HandleMark
+                    key={`${ring}:${index}:${side}`}
+                    vertex={rings[ring][index]}
+                    side={side}
+                    radius={radius}
+                    handleKey={`${ring}:${index}:${side}`}
+                />
+            ))}
         </g>
     );
 }
 
-/** The shape being traced, with a rubber band to the pointer. */
+/**
+ * The shape being traced, with a rubber band to the pointer - curving as the
+ * last point's handle says - and that point's handles while they are pulled out.
+ */
 function DraftView({ points, cursor, closes, canClose, scale }: {
     points: Vertex[];
     cursor: Point | null;
@@ -387,15 +466,14 @@ function DraftView({ points, cursor, closes, canClose, scale }: {
 }) {
     if (points.length === 0) return null;
     const radius = 3 / scale;
-    // Drawn as it will be: the last point placed bends the rubber band if it
-    // is a curve point.
-    const path = curvePath(cursor ? [...points, cursor] : points, false);
+    const last = points[points.length - 1];
+    const path = curveData(cursor ? [...points, makeVertex(cursor)] : points, false);
 
     return (
         <g pointerEvents="none">
             {closes && cursor && points.length >= 2 && (
                 <path
-                    d={pathData([cursor, points[0]], false)}
+                    d={polylineData([cursor, points[0]], false)}
                     fill="none"
                     stroke={DRAFT_COLOUR}
                     strokeOpacity={0.5}
@@ -405,12 +483,14 @@ function DraftView({ points, cursor, closes, canClose, scale }: {
                 />
             )}
             <path
-                d={pathData(path, false)}
+                d={path}
                 fill="none"
                 stroke={DRAFT_COLOUR}
                 strokeWidth={1.5}
                 vectorEffect="non-scaling-stroke"
             />
+            <HandleMark vertex={last} side="in" radius={HANDLE_RADIUS / scale} />
+            <HandleMark vertex={last} side="out" radius={HANDLE_RADIUS / scale} />
             {points.map((point, i) => (
                 <VertexMark
                     key={i}
@@ -488,40 +568,6 @@ function IconButton({ name, keys, isDisabled, isActive, onPress, children }: {
 }
 
 /**
- * Whether the tool in use places corners or curve points. Only there while
- * drawing, under the tools, so it reads as the drawing tool's own setting
- * rather than a second tool.
- */
-function PointKindPicker({ curve, onChange }: { curve: boolean; onChange: (curve: boolean) => void }) {
-    const option = (value: boolean, name: string, icon: ReactNode) => (
-        <Tooltip content={<Tip name={name} keys="C" />} placement="bottom" delay={400}>
-            <Button
-                size="sm"
-                radius="sm"
-                variant={curve === value ? "solid" : "light"}
-                role="radio"
-                aria-checked={curve === value}
-                startContent={icon}
-                onPress={() => onChange(value)}
-            >
-                {name}
-            </Button>
-        </Tooltip>
-    );
-
-    return (
-        <div
-            role="radiogroup"
-            aria-label="Points"
-            className="flex items-center gap-1 p-1 rounded-lg bg-(--bg-surface) border border-(--border) backdrop-blur-md"
-        >
-            {option(false, "Straight", <Activity className="w-4 h-4" />)}
-            {option(true, "Curve", <Spline className="w-4 h-4" />)}
-        </div>
-    );
-}
-
-/**
  * The card image, with each adjusting area's part of it redrawn through that
  * area's filter. Every layer starts from the original image, so where areas
  * overlap the later one wins - as in the exported image.
@@ -577,8 +623,6 @@ export function CardArtCanvas() {
     // Null while the card is fitted to the view - it then follows resizes.
     const [view, setView] = useState<View | null>(null);
     const [draft, setDraft] = useState<{ tool: CardArtTool; points: Vertex[] }>({ tool: "select", points: [] });
-    // Whether new points are curve points rather than corners.
-    const [curveMode, setCurveMode] = useState(false);
     const [cursor, setCursor] = useState<Point | null>(null);
     const [vertex, setVertex] = useState<{ shapeId: string; ref: VertexRef } | null>(null);
     const [spaceHeld, setSpaceHeld] = useState(false);
@@ -897,10 +941,8 @@ export function CardArtCanvas() {
             }
 
             if (key.toLowerCase() === "c") {
-                // Switches the selected point or, while drawing, the kind of
-                // point the next click places.
+                // Switches the selected point between smooth and a corner.
                 if (tool === "select" && selected && activeVertex) toggleVertex(selected, activeVertex);
-                else if (drawing) setCurveMode((on) => !on);
                 return;
             }
 
@@ -996,14 +1038,48 @@ export function CardArtCanvas() {
             const last = draftPoints[draftPoints.length - 1];
             // The second press of a double-click lands on the point just placed.
             if (last && near(point, last, DRAG_THRESHOLD)) return;
-            // Shift places the other kind of point, for a single corner in a curve or the reverse.
-            const smooth = curveMode !== event.shiftKey;
-            setDraft({ tool, points: [...draftPoints, withSmooth(roundPoint(point), smooth)] });
+            // As with a pen tool: a click places a corner, and dragging on
+            // from it pulls out handles to curve the path through it.
+            const points = [...draftPoints, makeVertex(roundPoint(point))];
+            setDraft({ tool, points });
+            dragRef.current = {
+                kind: "place",
+                pointerId: event.pointerId,
+                tool,
+                index: points.length - 1,
+                startX: event.clientX,
+                startY: event.clientY,
+                moved: false,
+            };
+            capture(event);
             return;
         }
 
         if (tool !== "select") return;
         const target = event.target instanceof Element ? event.target : null;
+
+        const handleAttribute = target?.getAttribute("data-handle");
+        if (handleAttribute && selected) {
+            const [ring, index, side] = handleAttribute.split(":");
+            const ref = { ring: Number(ring), index: Number(index) };
+            const owner = shapeRings(selected)[ref.ring]?.[ref.index];
+            const end = owner ? handlePoint(owner, side as HandleSide) : null;
+            if (end) {
+                dragRef.current = {
+                    kind: "handle",
+                    pointerId: event.pointerId,
+                    shapeId: selected.id,
+                    ref,
+                    side: side as HandleSide,
+                    offset: { x: end.x - point.x, y: end.y - point.y },
+                    startX: event.clientX,
+                    startY: event.clientY,
+                    moved: false,
+                };
+                capture(event);
+                return;
+            }
+        }
 
         const vertexAttribute = target?.getAttribute("data-vertex");
         if (vertexAttribute && selected) {
@@ -1011,6 +1087,20 @@ export function CardArtCanvas() {
             const ref = { ring, index };
             const grabbed = shapeRings(selected)[ring]?.[index] ?? point;
             setVertex({ shapeId: selected.id, ref });
+            if (event.altKey) {
+                // As a pen tool's convert-point: drags new handles out of it.
+                dragRef.current = {
+                    kind: "pull",
+                    pointerId: event.pointerId,
+                    shapeId: selected.id,
+                    ref,
+                    startX: event.clientX,
+                    startY: event.clientY,
+                    moved: false,
+                };
+                capture(event);
+                return;
+            }
             dragRef.current = {
                 kind: "vertex",
                 pointerId: event.pointerId,
@@ -1092,6 +1182,38 @@ export function CardArtCanvas() {
             }
             drag.moved = true;
             setMarquee([drag.startPoint, point]);
+        } else if (drag.kind === "place") {
+            if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) {
+                return;
+            }
+            drag.moved = true;
+            // Alt pulls out just the handle ahead, for a corner the path leaves curving.
+            const to = roundPoint(point);
+            setDraft((current) => (current.tool !== drag.tool
+                ? current
+                : {
+                    ...current,
+                    points: current.points.map((v, i) => (i === drag.index ? pullHandles(v, to, event.altKey) : v)),
+                }));
+        } else if (drag.kind === "handle") {
+            if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) {
+                return;
+            }
+            drag.moved = true;
+            // Alt breaks a smooth point's handles apart, to move this one on its own.
+            const to = roundPoint({ x: point.x + drag.offset.x, y: point.y + drag.offset.y });
+            preview((list) => list.map((shape) => (shape.id === drag.shapeId
+                ? moveHandle(shape, drag.ref, drag.side, to, event.altKey)
+                : shape)));
+        } else if (drag.kind === "pull") {
+            if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) {
+                return;
+            }
+            drag.moved = true;
+            const to = roundPoint(point);
+            preview((list) => list.map((shape) => (shape.id === drag.shapeId
+                ? pullVertexHandles(shape, drag.ref, to)
+                : shape)));
         } else if (drag.kind === "vertex") {
             // A click - or a double-click to switch the point - must not nudge it.
             if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) {
@@ -1122,6 +1244,8 @@ export function CardArtCanvas() {
         }
         if (drag.kind === "pan") {
             setIsPanning(false);
+        } else if (drag.kind === "place") {
+            // The draft is the canvas's own until it is finished.
         } else if (drag.kind === "marquee") {
             setMarquee(null);
             const point = toCard(event);
@@ -1171,9 +1295,8 @@ export function CardArtCanvas() {
         if (!hit || hit.distance * current.scale > INSERT_RADIUS) return;
         const ref = { ring: hit.ring, index: hit.index };
         const targetId = selected.id;
-        // A point added to a curve keeps it curving.
-        const inserted = withSmooth(roundPoint(hit.point), hit.curved);
-        commit((list) => list.map((shape) => (shape.id === targetId ? insertVertex(shape, ref, inserted) : shape)));
+        // Split where it was clicked, the path keeping its shape.
+        commit((list) => list.map((shape) => (shape.id === targetId ? splitSegment(shape, hit) : shape)));
         setVertex({ shapeId: targetId, ref });
     };
 
@@ -1335,7 +1458,6 @@ export function CardArtCanvas() {
                         <Hand className="w-4 h-4" />
                     </ToolButton>
                 </div>
-                {drawing && <PointKindPicker curve={curveMode} onChange={setCurveMode} />}
                 {tool === "text" && (
                     <TextReviewBar
                         onTrace={() => void traceText()}

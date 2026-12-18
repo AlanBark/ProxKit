@@ -20,18 +20,14 @@ use boostvoronoi::prelude::Line;
 use centerline::Centerline;
 use vector_traits::glam::DVec3;
 
+use super::fit::{fit_stroke, FitSettings};
 use super::mask::{components, Bitmap, Component};
 use super::settings::Settings;
 
-/// A point on a stroke, in the bitmap's pixels.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StrokePoint {
-    pub x: f32,
-    pub y: f32,
-    /// Whether the stroke curves through here, rather than turning a corner.
-    pub smooth: bool,
-}
+pub use super::fit::StrokePoint;
 
+/// A pen stroke as a pen-tool path: anchors joined by straight lines or
+/// cubic curves, in the bitmap's pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stroke {
     pub points: Vec<StrokePoint>,
@@ -613,45 +609,19 @@ fn trim_for_pen(line: AxisLine, pen: f32, usual: f32) -> Option<Vec<AxisPoint>> 
     (points.len() >= 2).then_some(points)
 }
 
-/// The editor's points for a centre line: a corner at each end, wherever it
-/// turns by `settings.corner` or more, and at both ends of every straight
-/// stretch longer than `settings.min_straight` stroke widths - so straight
-/// parts are drawn straight. The rest are curve points.
-fn editor_points(line: &[Vec2], closed: bool, w: f32, settings: &Settings) -> Vec<StrokePoint> {
-    let n = line.len();
-    let corner = settings.corner.to_radians();
-    let long = settings.min_straight * w;
-    let at = |i: i64| -> Option<Vec2> {
-        if closed {
-            Some(line[i.rem_euclid(n as i64) as usize])
-        } else {
-            (0..n as i64).contains(&i).then(|| line[i as usize])
-        }
-    };
-    (0..n)
-        .map(|i| {
-            let here = line[i];
-            let (before, after) = (at(i as i64 - 1), at(i as i64 + 1));
-            let smooth = match (before, after) {
-                (Some(before), Some(after)) if n >= 3 => {
-                    let (incoming, outgoing) = (sub(here, before), sub(after, here));
-                    let turn = (incoming[0] * outgoing[1] - incoming[1] * outgoing[0])
-                        .atan2(incoming[0] * outgoing[0] + incoming[1] * outgoing[1])
-                        .abs();
-                    turn < corner && length(incoming) < long && length(outgoing) < long
-                }
-                _ => false,
-            };
-            StrokePoint { x: here[0], y: here[1], smooth }
-        })
-        .collect()
-}
-
 /// The centre-line strokes of the letters in `ink`, whose strokes are about
 /// `stroke_width` pixels wide, for a pen whose ink is `pen_radius` pixels in
-/// radius - see `trim_for_pen`.
-pub fn strokes(ink: &Bitmap, stroke_width: f32, settings: &Settings, pen_radius: f32) -> Vec<Stroke> {
+/// radius - see `trim_for_pen` - as pen-tool paths that stray at most
+/// `deviation` pixels from the centre lines - see `fit::fit_stroke`.
+pub fn strokes(ink: &Bitmap, stroke_width: f32, settings: &Settings, pen_radius: f32, deviation: f32) -> Vec<Stroke> {
     let w = stroke_width.max(1.0);
+    let fit = FitSettings {
+        tolerance: deviation,
+        corner: settings.corner,
+        min_straight: settings.min_straight * w,
+        simplify: settings.centreline_tolerance,
+        reach: 0.25 * w,
+    };
     let mut found = Vec::new();
     for letter in components(ink, true) {
         let (simplified, exact) = outline_segments(&outlines(&letter), settings.outline_tolerance);
@@ -663,18 +633,15 @@ pub fn strokes(ink: &Bitmap, stroke_width: f32, settings: &Settings, pen_radius:
         let ink_at = |[x, y]: Vec2| ink.get(x.floor() as i64, y.floor() as i64);
         let mut axis = Axis::new(&traced, ink_at);
         axis.prune(settings.scale_axis);
-        let tolerance = settings.centreline_tolerance;
-        let mut letter_strokes: Vec<Stroke> = axis
+        let lines: Vec<(Vec<Vec2>, bool)> = axis
             .polylines(settings.straight_through)
             .into_iter()
             .filter_map(|line| {
                 let closed = line.closed;
                 let points = trim_for_pen(line, pen_radius, 0.5 * w)?;
                 let flat: Vec<Vec2> = points.iter().map(|p| [p[0], p[1]]).collect();
-                let flat = if closed { simplify_loop(&flat, tolerance) } else { simplify(&flat, tolerance) };
-                Some(Stroke { closed: closed && flat.len() >= 3, points: editor_points(&flat, closed, w, settings) })
+                (flat.len() >= 2).then_some((flat, closed))
             })
-            .filter(|stroke| stroke.points.len() >= 2)
             .collect();
 
         // A dot - a full stop, the dot of an i, a bullet - is a blob, not a
@@ -684,21 +651,25 @@ pub fn strokes(ink: &Bitmap, stroke_width: f32, settings: &Settings, pen_radius:
         let ys = letter.pixels.iter().map(|p| p.1 as f32);
         let width = xs.clone().fold(f32::MIN, f32::max) - xs.fold(f32::MAX, f32::min) + 1.0;
         let height = ys.clone().fold(f32::MIN, f32::max) - ys.fold(f32::MAX, f32::min) + 1.0;
-        let reach: f32 = letter_strokes
+        let reach: f32 = lines
             .iter()
-            .map(|s| s.points.windows(2).map(|p| length(sub([p[1].x, p[1].y], [p[0].x, p[0].y]))).sum::<f32>())
+            .map(|(points, _)| points.windows(2).map(|p| length(sub(p[1], p[0]))).sum::<f32>())
             .sum();
-        if reach < 0.5 * width.max(height) {
+        let letter_strokes = if reach < 0.5 * width.max(height) {
             let [cx, cy] = letter.centre();
             let half = (0.25 * width.min(height)).max(0.5);
-            letter_strokes = vec![Stroke {
-                points: vec![
-                    StrokePoint { x: cx - half, y: cy, smooth: false },
-                    StrokePoint { x: cx + half, y: cy, smooth: false },
-                ],
-                closed: false,
-            }];
-        }
+            vec![Stroke { points: vec![StrokePoint::corner(cx - half, cy), StrokePoint::corner(cx + half, cy)], closed: false }]
+        } else {
+            lines
+                .iter()
+                .map(|(points, closed)| {
+                    let anchors = fit_stroke(points, *closed, &fit);
+                    // A loop needs two anchors at least, to go round between them.
+                    Stroke { closed: *closed && anchors.len() >= 2, points: anchors }
+                })
+                .filter(|stroke| stroke.points.len() >= 2)
+                .collect()
+        };
         found.extend(letter_strokes);
     }
     found.sort_by(|a, b| {
@@ -730,7 +701,7 @@ mod tests {
     }
 
     fn trace(bitmap: &Bitmap, w: f32) -> Vec<Stroke> {
-        strokes(bitmap, w, &Settings::default(), 0.0)
+        strokes(bitmap, w, &Settings::default(), 0.0, 1.0)
     }
 
     fn span(stroke: &Stroke, axis: usize) -> f32 {
@@ -968,13 +939,17 @@ mod tests {
     }
 
     #[test]
-    fn straight_stretches_keep_corner_points_and_curves_get_curve_points() {
-        let w = 10.0;
-        // A long straight run, then a gentle curve.
-        let line = [[0.0, 0.0], [40.0, 0.0], [45.0, 1.0], [49.0, 3.0], [52.0, 6.0]];
-        let points = editor_points(&line, false, w, &Settings::default());
-        let smooth: Vec<bool> = points.iter().map(|p| p.smooth).collect();
-        assert_eq!(smooth, vec![false, false, true, true, false]);
+    fn a_ring_is_traced_with_a_few_anchors_and_smooth_handles() {
+        let ring = |x: i64, y: i64| {
+            let d = ((x as f32 + 0.5 - 60.0).powi(2) + (y as f32 + 0.5 - 60.0).powi(2)).sqrt();
+            (38.0..52.0).contains(&d)
+        };
+        let found = trace(&draw(120, 120, ring), 14.0);
+        let stroke = &found[0];
+        assert!((2..=4).contains(&stroke.points.len()), "{stroke:?}");
+        assert!(stroke.points.iter().all(|p| p.handle_in.is_some() && p.handle_out.is_some()), "{stroke:?}");
+        // The anchors sit on the ring's centre line.
+        assert!(stroke.points.iter().all(|p| ((p.x - 60.0).hypot(p.y - 60.0) - 45.0).abs() < 1.5), "{stroke:?}");
     }
 }
 

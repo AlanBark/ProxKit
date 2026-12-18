@@ -112,7 +112,7 @@ describe("generateCardArtDxf", () => {
         const rounded: AreaShape = {
             ...box,
             fill: { type: "none", params: {} },
-            rings: [box.rings[0].map((v, i) => (i === 2 ? { ...v, smooth: true } : v))],
+            rings: [box.rings[0].map((v, i) => (i === 2 ? { ...v, handleIn: { x: 0, y: -4 }, handleOut: { x: -6, y: 0 }, smooth: true } : v))],
         };
         const [outline] = polylines(dxfOf([rounded]));
         expect(outline.points.length).toBeGreaterThan(10);

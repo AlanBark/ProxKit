@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-    closestOnSegment, curveCount, curvePath, insertVertex, moveVertex, nearestSegment, pathSpans, pointInRings, removeVertex,
-    setAllSmooth, setVertexSmooth, shapePaths, shapesInside, translateShape,
+    canLoop, closestOnSegment, cubicAt, curveCount, curveData, curvePath, handlesFromCurvePoints, insertVertex,
+    moveHandle, moveVertex, nearestSegment, pathSpans, pointInRings, pullHandles, removeVertex, segmentAt, segments,
+    setAllSmooth, setVertexSmooth, shapePaths, shapesInside, splitSegment, translateShape,
 } from "./geometry";
 import type { AreaShape, LineShape, Point, Vertex } from "./types";
 
@@ -12,7 +13,9 @@ const square: Vertex[] = [
     { x: 0, y: 10 },
 ];
 
-const curved = (points: Point[]): Vertex[] => points.map((p) => ({ ...p, smooth: true }));
+/** Curve points as the first files had them, with the handles that draw the same Catmull-Rom curve. */
+const curved = (points: Point[], closed: boolean): Vertex[] =>
+    handlesFromCurvePoints(points.map((p) => ({ ...p, smooth: true })), closed);
 
 function area(rings: Vertex[][]): AreaShape {
     return { id: "a", kind: "area", name: "Area 1", rings, fill: { type: "none", params: {} }, outline: true };
@@ -57,81 +60,109 @@ describe("curvePath", () => {
     });
 
     it("passes through every point it was given", () => {
-        const points = curved([{ x: 0, y: 0 }, { x: 5, y: 8 }, { x: 12, y: 3 }, { x: 20, y: 9 }]);
+        const points = curved([{ x: 0, y: 0 }, { x: 5, y: 8 }, { x: 12, y: 3 }, { x: 20, y: 9 }], false);
         const path = curvePath(points, false);
         for (const p of points) expect(path.some((c) => near(c, p))).toBe(true);
         expect(path[0]).toEqual({ x: 0, y: 0 });
         expect(path[path.length - 1]).toEqual({ x: 20, y: 9 });
     });
 
-    it("draws centripetal Catmull-Rom curves through curve points", () => {
-        const ring = curved([{ x: 0, y: 0 }, { x: 14, y: 2 }, { x: 11, y: 9 }, { x: 3, y: 12 }, { x: 1, y: 5 }]);
-        const spans = pathSpans(ring, true);
-        const at = (i: number) => ring[(i + ring.length) % ring.length];
-        spans.forEach((span, i) => {
-            span.forEach((p, k) => {
-                const expected = catmullRom(at(i - 1), at(i), at(i + 1), at(i + 2), k / (span.length - 1));
-                expect(p.x).toBeCloseTo(expected.x, 9);
-                expect(p.y).toBeCloseTo(expected.y, 9);
-            });
+    it("follows each segment's curve within a hundredth of a millimetre", () => {
+        const ring = curved(square, true);
+        segments(ring, true).forEach((segment, i) => {
+            const span = pathSpans(ring, true)[i];
+            const steps = span.length - 1;
+            expect(steps).toBeGreaterThan(5);
+            for (let k = 0; k < steps; k++) {
+                const middle = { x: (span[k].x + span[k + 1].x) / 2, y: (span[k].y + span[k + 1].y) / 2 };
+                const onCurve = cubicAt(segment, (k + 0.5) / steps);
+                expect(Math.hypot(middle.x - onCurve.x, middle.y - onCurve.y)).toBeLessThan(0.0101);
+            }
         });
     });
 
-    it("adds points between curve points, finely enough for a pen", () => {
-        const path = curvePath(curved(square), true);
-        expect(path.length).toBeGreaterThan(square.length * 10);
-        for (let i = 1; i < path.length; i++) {
-            expect(Math.hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y)).toBeLessThan(0.5);
-        }
-    });
-
     it("does not repeat the start of a closed curve at its end", () => {
-        const path = curvePath(curved(square), true);
+        const path = curvePath(curved(square, true), true);
         expect(path[path.length - 1]).not.toEqual(path[0]);
     });
 
-    it("joins two corners with a straight segment, even in a curving path", () => {
-        // The top edge has corners at both ends; the rest curves.
-        const ring: Vertex[] = [square[0], square[1], { ...square[2], smooth: true }, { ...square[3], smooth: true }];
-        const [top, right] = pathSpans(ring, true);
+    it("joins two anchors with no handles facing each other by a straight line", () => {
+        const ring: Vertex[] = [
+            square[0],
+            square[1],
+            { ...square[2], handleOut: { x: 0, y: 3 } },
+            square[3],
+        ];
+        const [top, right, bottom, left] = pathSpans(ring, true);
         expect(top).toEqual([{ x: 0, y: 0 }, { x: 10, y: 0 }]);
-        expect(right.length).toBeGreaterThan(2);
+        expect(right).toEqual([{ x: 10, y: 0 }, { x: 10, y: 10 }]);
+        expect(bottom.length).toBeGreaterThan(2);
+        expect(left).toEqual([{ x: 0, y: 10 }, { x: 0, y: 0 }]);
     });
 
-    it("bends smoothly through a curve point and turns sharply at a corner", () => {
-        const points: Vertex[] = [
+    it("bends smoothly through a smooth point and turns sharply at a corner", () => {
+        const points = handlesFromCurvePoints([
             { x: 0, y: 0 },
             { x: 10, y: 6, smooth: true },
             { x: 20, y: 0 },
             { x: 30, y: 6 },
-        ];
-        const path = curvePath(points, false);
-        const angleAt = (vertex: Point) => {
-            const i = path.findIndex((p) => near(p, vertex));
-            return turn(heading(path[i - 1], path[i]), heading(path[i], path[i + 1]));
+        ], false);
+        // Which way the path arrives at point i, and leaves it.
+        const angleAt = (i: number) => {
+            const arriving = segmentAt(points, i - 1);
+            const leaving = segmentAt(points, i);
+            return turn(
+                heading(cubicAt(arriving, 0.999), cubicAt(arriving, 1)),
+                heading(cubicAt(leaving, 0), cubicAt(leaving, 0.001))
+            );
         };
-        expect(angleAt(points[1])).toBeLessThan(0.1);
-        expect(angleAt(points[2])).toBeGreaterThan(0.5);
-    });
-
-    it("treats the ends of an open path as corners", () => {
-        expect(curvePath(curved([{ x: 0, y: 0 }, { x: 5, y: 5 }]), false)).toEqual([{ x: 0, y: 0 }, { x: 5, y: 5 }]);
+        expect(angleAt(1)).toBeLessThan(0.01);
+        expect(angleAt(2)).toBeGreaterThan(0.5);
     });
 
     it("copes with repeated points", () => {
-        const path = curvePath(curved([{ x: 0, y: 0 }, { x: 0, y: 0 }, { x: 5, y: 5 }, { x: 9, y: 1 }]), false);
+        const path = curvePath(curved([{ x: 0, y: 0 }, { x: 0, y: 0 }, { x: 5, y: 5 }, { x: 9, y: 1 }], false), false);
         expect(path.every((p) => Number.isFinite(p.x) && Number.isFinite(p.y))).toBe(true);
     });
 
-    it("gives the pen plain points, without the kind of point they came from", () => {
-        expect(curvePath(curved(square), true).every((p) => !("smooth" in p))).toBe(true);
+    it("gives the pen plain points, without handles", () => {
+        expect(curvePath(curved(square, true), true).every((p) => Object.keys(p).join() === "x,y")).toBe(true);
+    });
+});
+
+describe("handlesFromCurvePoints", () => {
+    it("gives the handles that draw the centripetal Catmull-Rom curve the first files drew", () => {
+        const ring = curved([{ x: 0, y: 0 }, { x: 14, y: 2 }, { x: 11, y: 9 }, { x: 3, y: 12 }, { x: 1, y: 5 }], true);
+        const at = (i: number) => ring[(i + ring.length) % ring.length];
+        segments(ring, true).forEach((segment, i) => {
+            for (const u of [0.1, 0.25, 0.5, 0.8]) {
+                const expected = catmullRom(at(i - 1), at(i), at(i + 1), at(i + 2), u);
+                const actual = cubicAt(segment, u);
+                // Handles are kept to the micron.
+                expect(Math.hypot(actual.x - expected.x, actual.y - expected.y)).toBeLessThan(2e-3);
+            }
+        });
+    });
+
+    it("treats the ends of an open path as corners, and leaves corners beside corners straight", () => {
+        expect(curved([{ x: 0, y: 0 }, { x: 5, y: 5 }], false)).toEqual([{ x: 0, y: 0, smooth: true }, { x: 5, y: 5, smooth: true }]);
+        const [first] = handlesFromCurvePoints([{ x: 0, y: 0 }, { x: 5, y: 0 }, { x: 9, y: 3, smooth: true }], false);
+        expect(first).toEqual({ x: 0, y: 0 });
     });
 });
 
 describe("shapePaths", () => {
     it("is the points themselves until some of them curve", () => {
         expect(shapePaths(area([square]))).toEqual([square]);
-        expect(shapePaths(area([curved(square)]))[0].length).toBeGreaterThan(square.length);
+        expect(shapePaths(area([curved(square, true)]))[0].length).toBeGreaterThan(square.length);
+    });
+});
+
+describe("curveData", () => {
+    it("draws straight lines as lines and curves as the cubics they are", () => {
+        expect(curveData(square, true)).toBe("M0 0L10 0L10 10L0 10L0 0Z");
+        const bent: Vertex[] = [{ x: 0, y: 0, handleOut: { x: 2, y: -3 } }, { x: 10, y: 0, handleIn: { x: -1, y: -2 } }];
+        expect(curveData(bent, false)).toBe("M0 0C2 -3 9 -2 10 0");
     });
 });
 
@@ -143,20 +174,45 @@ describe("corners and curves", () => {
 
         const all = setAllSmooth(one, true);
         expect(curveCount(all)).toEqual({ curves: 4, points: 4 });
-        // Corners carry no flag at all, so files stay as they were.
+        // Corners lose their handles and carry no flag, so files stay as they were.
         expect(setAllSmooth(all, false)).toEqual(area([square]));
+        // Even a corner that had handles of its own.
+        const pulled = area([[square[0], { ...square[1], handleOut: { x: 2, y: 2 } }, square[2], square[3]]]);
+        expect(setAllSmooth(pulled, false)).toEqual(area([square]));
     });
 
-    it("keeps each point's kind when the shape is edited", () => {
-        const shape = area([curved(square)]);
+    it("gives a point made smooth handles in line, along its neighbours", () => {
+        const one = setVertexSmooth(line(square), { ring: 0, index: 1 }, true);
+        const v = one.kind === "line" ? one.points[1] : null;
+        expect(v?.handleIn && v.handleOut).toBeTruthy();
+        const cross = v!.handleIn!.x * v!.handleOut!.y - v!.handleIn!.y * v!.handleOut!.x;
+        expect(Math.abs(cross)).toBeLessThan(1e-3);
+        // Pointing back towards the point before and on towards the one after.
+        expect(v!.handleIn!.x).toBeLessThan(0);
+        expect(v!.handleOut!.y).toBeGreaterThan(0);
+    });
+
+    it("lines up a corner's own handles when it is made smooth", () => {
+        const kinked = line([{ x: 0, y: 0 }, { x: 5, y: 0, handleIn: { x: -2, y: 0 }, handleOut: { x: 0, y: 3 } }, { x: 9, y: 9 }]);
+        const result = setVertexSmooth(kinked, { ring: 0, index: 1 }, true);
+        const v = result.kind === "line" ? result.points[1] : null;
+        expect(Math.hypot(v!.handleIn!.x, v!.handleIn!.y)).toBeCloseTo(2, 2);
+        expect(Math.hypot(v!.handleOut!.x, v!.handleOut!.y)).toBeCloseTo(3, 2);
+        const cross = v!.handleIn!.x * v!.handleOut!.y - v!.handleIn!.y * v!.handleOut!.x;
+        expect(Math.abs(cross)).toBeLessThan(1e-2);
+    });
+
+    it("keeps each point's kind and handles when the shape is edited", () => {
+        const shape = area([curved(square, true)]);
+        const handles = { handleIn: shape.rings[0][1].handleIn, handleOut: shape.rings[0][1].handleOut };
         const moved = moveVertex(shape, { ring: 0, index: 1 }, { x: 12, y: 1 });
-        expect(moved.kind === "area" && moved.rings[0][1]).toEqual({ x: 12, y: 1, smooth: true });
+        expect(moved.kind === "area" && moved.rings[0][1]).toEqual({ x: 12, y: 1, smooth: true, ...handles });
         const shifted = translateShape(shape, 1, 1);
         expect(shifted.kind === "area" && shifted.rings[0].every((v) => v.smooth)).toBe(true);
     });
 
     it("measures to the curve as drawn, and says whether it curves there", () => {
-        const arc = line([{ x: 0, y: 0 }, { x: 10, y: 10, smooth: true }, { x: 20, y: 0 }]);
+        const arc = line(handlesFromCurvePoints([{ x: 0, y: 0 }, { x: 10, y: 10, smooth: true }, { x: 20, y: 0 }], false));
         const [first] = pathSpans(arc.points, false);
         const onCurve = first[Math.floor(first.length / 2)];
         // Well away from the straight line between the span's points...
@@ -203,6 +259,55 @@ describe("editing", () => {
         expect(result).toMatchObject({ kind: "line", closed: false, points: square.slice(1, 3) });
     });
 
+    it("keeps a loop of two points closed while a curve goes round between them", () => {
+        const o = curved([{ x: 0, y: 0 }, { x: 4, y: 0 }, { x: 4, y: 4 }], true);
+        const result = removeVertex(line(o, true), { ring: 0, index: 2 });
+        expect(result).toMatchObject({ kind: "line", closed: true });
+        expect(canLoop([{ x: 0, y: 0 }, { x: 4, y: 0 }])).toBe(false);
+    });
+
+    it("adds a point on a curve without changing its shape", () => {
+        const bent = line([{ x: 0, y: 0, handleOut: { x: 3, y: -6 } }, { x: 10, y: 0, handleIn: { x: -2, y: -5 } }]);
+        const before = segmentAt(bent.points, 0);
+        const split = splitSegment(bent, { ring: 0, index: 1, t: 0.3 });
+        const points = split.kind === "line" ? split.points : [];
+        expect(points).toHaveLength(3);
+        expect(points[1].smooth).toBe(true);
+        const [first, second] = [segmentAt(points, 0), segmentAt(points, 1)];
+        for (const s of [0, 0.2, 0.5, 0.9, 1]) {
+            const a = cubicAt(first, s);
+            const b = cubicAt(before, 0.3 * s);
+            expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeLessThan(2e-3);
+            const c = cubicAt(second, s);
+            const d = cubicAt(before, 0.3 + 0.7 * s);
+            expect(Math.hypot(c.x - d.x, c.y - d.y)).toBeLessThan(2e-3);
+        }
+    });
+
+    it("adds a corner on a straight line", () => {
+        const split = splitSegment(line(square), { ring: 0, index: 1, t: 0.25 });
+        expect(split.kind === "line" && split.points[1]).toEqual({ x: 2.5, y: 0 });
+    });
+
+    it("swings a smooth point's other handle round in line, or breaks them apart", () => {
+        const smooth = line([{ x: 0, y: 0 }, { x: 5, y: 5, handleIn: { x: -2, y: 0 }, handleOut: { x: 4, y: 0 }, smooth: true }]);
+        const turned = moveHandle(smooth, { ring: 0, index: 1 }, "out", { x: 5, y: 8 });
+        expect(turned.kind === "line" && turned.points[1]).toEqual({
+            x: 5, y: 5, handleIn: { x: 0, y: -2 }, handleOut: { x: 0, y: 3 }, smooth: true,
+        });
+        const broken = moveHandle(smooth, { ring: 0, index: 1 }, "out", { x: 5, y: 8 }, true);
+        expect(broken.kind === "line" && broken.points[1]).toEqual({
+            x: 5, y: 5, handleIn: { x: -2, y: 0 }, handleOut: { x: 0, y: 3 },
+        });
+    });
+
+    it("pulls handles out of a point either side of it, or just ahead", () => {
+        expect(pullHandles({ x: 1, y: 1 }, { x: 4, y: 5 })).toEqual({
+            x: 1, y: 1, handleIn: { x: -3, y: -4 }, handleOut: { x: 3, y: 4 }, smooth: true,
+        });
+        expect(pullHandles({ x: 1, y: 1 }, { x: 4, y: 5 }, true)).toEqual({ x: 1, y: 1, handleOut: { x: 3, y: 4 } });
+    });
+
     it("translates every point, rounded to the micron", () => {
         const moved = translateShape(line([{ x: 1, y: 1 }, { x: 2, y: 2 }]), 0.1 + 0.2, 1 / 3);
         expect(moved.kind === "line" && moved.points).toEqual([{ x: 1.3, y: 1.333 }, { x: 2.3, y: 2.333 }]);
@@ -233,7 +338,7 @@ describe("shapesInside", () => {
 
     it("counts a curve by the way it bulges, not just its points", () => {
         // Through (0, 0), (5, 4) and (10, 0): the curve rises a little past 4 near its middle.
-        const arch = stroke("arch", [{ x: 0, y: 0 }, { x: 5, y: 4, smooth: true }, { x: 10, y: 0 }]);
+        const arch = stroke("arch", handlesFromCurvePoints([{ x: 0, y: 0 }, { x: 5, y: 4, smooth: true }, { x: 10, y: 0 }], false));
         expect(shapesInside([arch], { x: -1, y: -1 }, { x: 11, y: 4.5 })).toEqual(["arch"]);
         const bulge = Math.max(...shapePaths(arch)[0].map((p) => p.y));
         expect(shapesInside([arch], { x: -1, y: -1 }, { x: 11, y: bulge - 0.01 })).toEqual([]);

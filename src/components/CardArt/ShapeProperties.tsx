@@ -7,9 +7,8 @@ import {
     ADJUSTMENTS, ADJUST_MAX, ADJUST_MIN, LIGHTNESS, adjustValue, changesImage, stepLightness,
     withAdjustment, withImageAdjust,
 } from "../../utils/cardArt/adjust";
-import { curveCount, setAllSmooth } from "../../utils/cardArt/geometry";
+import { canLoop, curveCount, hasHandles, setAllSmooth, shapeRings } from "../../utils/cardArt/geometry";
 import type { AreaShape, Shape } from "../../utils/cardArt/types";
-import { MIN_AREA_POINTS } from "../../utils/cardArt/types";
 
 type ShapeChange = (shape: Shape) => Shape;
 
@@ -189,11 +188,16 @@ function PathControls({ shape, update }: { shape: Shape; update: (change: ShapeC
     const setTool = useCardArtStore((state) => state.setTool);
     const tool = useCardArtStore((state) => state.tool);
     const { curves, points } = curveCount(shape);
+    const bent = shapeRings(shape).some((ring) => ring.some(hasHandles));
 
     return (
         <Section
             title="Path"
-            note="Double-click a point on the card, or select it and press C, to switch just that point between corner and curve."
+            note={
+                "Select a point on the card to show its handles, and drag them to shape the curve - with Alt to move one on its own. "
+                + "Double-click a point, or press C, to switch it between corner and smooth; Alt-drag from a point to pull out new handles. "
+                + "Double-click the path to add a point."
+            }
         >
             <div className="grid grid-cols-2 gap-2">
                 <Button
@@ -201,7 +205,7 @@ function PathControls({ shape, update }: { shape: Shape; update: (change: ShapeC
                     radius="sm"
                     variant="ghost"
                     startContent={<Activity className="w-4 h-4" />}
-                    isDisabled={curves === 0}
+                    isDisabled={curves === 0 && !bent}
                     onPress={() => update((s) => setAllSmooth(s, false))}
                 >
                     All corners
@@ -222,7 +226,7 @@ function PathControls({ shape, update }: { shape: Shape; update: (change: ShapeC
                 <Switch
                     size="sm"
                     isSelected={shape.closed}
-                    isDisabled={shape.points.length < MIN_AREA_POINTS}
+                    isDisabled={!shape.closed && !canLoop(shape.points)}
                     onValueChange={(closed) => update((s) => (s.kind === "line" ? { ...s, closed } : s))}
                 >
                     Closed loop

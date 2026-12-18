@@ -69,28 +69,23 @@ describe("wordsInRect", () => {
 });
 
 describe("tracedLines", () => {
+    const corner = (x: number, y: number) => ({ x, y, handleIn: null, handleOut: null, smooth: false });
     const traced: TracedText = {
         ...SIZE,
         words: [
             [
+                { points: [corner(30, 30), corner(130, 30)], closed: false },
                 {
+                    // An O: two smooth anchors, handles out either side.
                     points: [
-                        { x: 30, y: 30, smooth: false },
-                        { x: 130, y: 30, smooth: false },
-                    ],
-                    closed: false,
-                },
-                {
-                    points: [
-                        { x: 200, y: 200, smooth: true },
-                        { x: 220, y: 200, smooth: true },
-                        { x: 210, y: 215, smooth: true },
+                        { x: 200, y: 200, handleIn: { x: 200, y: 220 }, handleOut: { x: 200, y: 180 }, smooth: true },
+                        { x: 240, y: 200, handleIn: { x: 240, y: 180 }, handleOut: { x: 240, y: 220 }, smooth: true },
                     ],
                     closed: true,
                 },
             ],
-            [{ points: [{ x: 300, y: 300, smooth: false }], closed: false }],
-            [{ points: [{ x: 40, y: 30, smooth: false }, { x: 40.04, y: 50.0004, smooth: false }], closed: false }],
+            [{ points: [corner(300, 300)], closed: false }],
+            [{ points: [corner(40, 30), corner(40.04, 50.0004)], closed: false }],
         ],
     };
 
@@ -101,12 +96,12 @@ describe("tracedLines", () => {
         // The one-point stroke is not a line.
         expect(lines.map((line) => line.name)).toEqual(["Text 5", "Text 6", "Text 7"]);
         expect(lines[0]).toMatchObject({ kind: "line", closed: false, points: [{ x: 0, y: 0 }, { x: 10, y: 0 }] });
-        expect(lines[0].points[0]).not.toHaveProperty("smooth");
+        expect(lines[0].points[0]).toEqual({ x: 0, y: 0 });
+        // Handles come over as offsets from their anchors, in mm on the card.
         expect(lines[1].closed).toBe(true);
         expect(lines[1].points).toEqual([
-            { x: 17, y: 17, smooth: true },
-            { x: 19, y: 17, smooth: true },
-            { x: 18, y: 18.5, smooth: true },
+            { x: 17, y: 17, handleIn: { x: 0, y: 2 }, handleOut: { x: 0, y: -2 }, smooth: true },
+            { x: 21, y: 17, handleIn: { x: 0, y: -2 }, handleOut: { x: 0, y: 2 }, smooth: true },
         ]);
         // Rounded as hand-placed points are.
         expect(lines[2].points[1]).toEqual({ x: 1.004, y: 2 });

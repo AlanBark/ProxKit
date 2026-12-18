@@ -118,15 +118,40 @@ describe("parseCardArt", () => {
 
     it("turns an early file's smooth shape into one of curve points", () => {
         const file = parseCardArt(edited((f) => {
+            f.version = 1;
             Object.assign((f.shapes as Shape[])[1], { smooth: true });
             Object.assign((f.shapes as Shape[])[0], { smooth: false });
         }));
         const [area, line] = file.shapes;
+        // A straight line between two ends, which curve points or not are corners.
         expect(line.kind === "line" && line.points).toEqual([{ x: 5, y: 5, smooth: true }, { x: 9, y: 5, smooth: true }]);
         expect("smooth" in line).toBe(false);
         // Not smooth: its points keep whatever they already said.
-        expect(area.kind === "area" && area.rings).toEqual((shapes[0] as { rings: unknown }).rings);
+        expect(area.kind === "area" && area.rings[0].map((v) => !!v.smooth)).toEqual([false, true, false]);
         expect("smooth" in area).toBe(false);
+    });
+
+    it("gives a version 1 file's curve points the handles that draw the curves it drew", () => {
+        const file = parseCardArt(edited((f) => {
+            f.version = 1;
+        }));
+        const ring = file.shapes[0].kind === "area" ? file.shapes[0].rings[0] : [];
+        // The curve point bends the path through it, in line.
+        const { handleIn, handleOut } = ring[1];
+        expect(handleIn && handleOut).toBeTruthy();
+        expect(Math.abs(handleIn!.x * handleOut!.y - handleIn!.y * handleOut!.x)).toBeLessThan(0.01);
+        // The corners either side leave towards it a third of the way, as the curve did.
+        expect(ring[0].handleOut).toEqual({ x: 20.333, y: 0 });
+        expect(ring[2].handleIn).toEqual({ x: 0, y: -28.667 });
+        // The side back from the last corner to the first was straight, and still is.
+        expect(ring[2].handleOut).toBeUndefined();
+        expect(ring[0].handleIn).toBeUndefined();
+    });
+
+    it("rejects a handle that is not a point", () => {
+        expect(() => parseCardArt(edited((f) => {
+            ((f.shapes as Shape[])[1] as { points: unknown }).points = [{ x: 1, y: 1, handleOut: { x: "far" } }, { x: 2, y: 2 }];
+        }))).toThrow(/damaged/);
     });
 
     it("keeps a fill type it does not know", () => {

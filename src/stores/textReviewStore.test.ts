@@ -114,14 +114,16 @@ describe("textReviewStore", () => {
         invoke.mockResolvedValueOnce(TRACED);
 
         review().setPenWidth(0.5);
+        review().setDeviation(0.1);
         const traced = await review().trace(3);
 
         expect(traced).toBe(TRACED);
-        // 0.5 mm on a 690 pixel wide image of a card 63 + 2 x 3 mm across.
+        // 0.5 mm and 0.1 mm on a 690 pixel wide image of a card 63 + 2 x 3 mm across.
         expect(invoke).toHaveBeenLastCalledWith("trace_card_text", {
             path: "C:/cards/card.png",
             words: [FOUND.words[0].corners, FOUND.words[2].corners],
             penWidth: 5,
+            deviation: 1,
         });
         expect(review().status).toBeNull();
     });
@@ -134,6 +136,14 @@ describe("textReviewStore", () => {
         expect(review().penWidth).toBe(2);
         review().cancel();
         expect(review().penWidth).toBe(2);
+    });
+
+    it("keeps the deviation within reason and for next time", () => {
+        review().setDeviation(0.08);
+        expect(review().deviation).toBe(0.08);
+        expect(localStorage.getItem("proxkit.cardArt.deviation")).toBe("0.08");
+        review().setDeviation(0);
+        expect(review().deviation).toBe(0.005);
     });
 
     it("keeps the review going if tracing fails or the image has changed", async () => {

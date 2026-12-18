@@ -42,13 +42,19 @@ pub struct FoundText {
     pub words: Vec<FoundWord>,
 }
 
-/// A point on a traced stroke.
+/// An anchor of a traced stroke, as a pen tool has them, in image pixels.
 #[derive(Debug, Clone, Copy, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../src/types/generated/")]
 pub struct TracedPoint {
     pub x: f32,
     pub y: f32,
-    /// Whether the stroke curves through it rather than turning a corner.
+    /// Where the handle shaping the curve coming in points; none if it comes in straight.
+    pub handle_in: Option<ImagePoint>,
+    /// Where the handle shaping the curve going out points; none if it goes out straight.
+    pub handle_out: Option<ImagePoint>,
+    /// Whether the stroke runs smoothly through it, its handles in line,
+    /// rather than turning a corner.
     pub smooth: bool,
 }
 
@@ -99,7 +105,13 @@ fn to_traced(stroke: Stroke) -> TracedStroke {
         points: stroke
             .points
             .into_iter()
-            .map(|p| TracedPoint { x: p.x, y: p.y, smooth: p.smooth })
+            .map(|p| TracedPoint {
+                x: p.x,
+                y: p.y,
+                handle_in: p.handle_in.map(|[x, y]| ImagePoint { x, y }),
+                handle_out: p.handle_out.map(|[x, y]| ImagePoint { x, y }),
+                smooth: p.smooth,
+            })
             .collect(),
         closed: stroke.closed,
     }
@@ -132,12 +144,19 @@ pub async fn find_card_text(path: String) -> Result<FoundText, String> {
 /// Traces the letters in each of `words` - boxes from `find_card_text` - in
 /// the card image at `path`, for a pen whose line is `pen_width` image pixels
 /// wide: the tips of strokes stop where its ink would spill past the letter.
+/// Each stroke is a pen-tool path straying at most `deviation` image pixels
+/// from the letter's centre line.
 #[tauri::command]
-pub async fn trace_card_text(path: String, words: Vec<Vec<ImagePoint>>, pen_width: f32) -> Result<TracedText, String> {
+pub async fn trace_card_text(
+    path: String,
+    words: Vec<Vec<ImagePoint>>,
+    pen_width: f32,
+    deviation: f32,
+) -> Result<TracedText, String> {
     off_thread(move || {
         let boxes = words.iter().map(|corners| to_corners(corners)).collect::<Result<Vec<_>, _>>()?;
         let image = open_image(&path)?;
-        let traced = card_text::trace_regions(&image, &boxes, &Settings::default(), pen_width.max(0.0))
+        let traced = card_text::trace_regions(&image, &boxes, &Settings::default(), pen_width.max(0.0), deviation.max(0.0))
             .into_iter()
             .map(|strokes| strokes.into_iter().map(to_traced).collect())
             .collect();

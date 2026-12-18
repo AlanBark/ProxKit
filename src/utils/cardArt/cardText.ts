@@ -3,7 +3,7 @@ import { CARD_DIMENSIONS } from "../../types/card";
 import type { FoundText } from "../../types/generated/FoundText";
 import type { ImagePoint } from "../../types/generated/ImagePoint";
 import type { TracedText } from "../../types/generated/TracedText";
-import { roundPoint } from "./geometry";
+import { canLoop, makeVertex, roundPoint } from "./geometry";
 import type { LineShape, Point, Shape, Vertex } from "./types";
 
 /**
@@ -37,9 +37,11 @@ export function findCardText(path: string): Promise<FoundText> {
 /**
  * Traces the letters in `words`, for a pen whose line is `penWidth` image
  * pixels wide: strokes' tips stop where its ink would run past the letter.
+ * Each stroke comes back as a pen-tool path straying at most `deviation`
+ * image pixels from the letter's centre line.
  */
-export function traceCardText(path: string, words: TextWord[], penWidth: number): Promise<TracedText> {
-    return invoke<TracedText>("trace_card_text", { path, words: words.map((word) => word.corners), penWidth });
+export function traceCardText(path: string, words: TextWord[], penWidth: number, deviation: number): Promise<TracedText> {
+    return invoke<TracedText>("trace_card_text", { path, words: words.map((word) => word.corners), penWidth, deviation });
 }
 
 /** How many of the image's pixels a length on the card covers. */
@@ -113,7 +115,12 @@ export function tracedLines(traced: TracedText, bleed: number, shapes: Shape[]):
         for (const stroke of strokes) {
             const points: Vertex[] = stroke.points.map((point) => {
                 const at = roundPoint(imageToCard(point, traced, bleed));
-                return point.smooth ? { ...at, smooth: true } : at;
+                const offset = (handle: ImagePoint | null) => {
+                    if (!handle) return undefined;
+                    const end = imageToCard(handle, traced, bleed);
+                    return { x: end.x - at.x, y: end.y - at.y };
+                };
+                return makeVertex(at, { handleIn: offset(point.handleIn), handleOut: offset(point.handleOut), smooth: point.smooth });
             });
             if (points.length < 2) continue;
             lines.push({
@@ -121,7 +128,7 @@ export function tracedLines(traced: TracedText, bleed: number, shapes: Shape[]):
                 kind: "line",
                 name: `Text ${number++}`,
                 points,
-                closed: stroke.closed && points.length >= 3,
+                closed: stroke.closed && canLoop(points),
             });
         }
     }

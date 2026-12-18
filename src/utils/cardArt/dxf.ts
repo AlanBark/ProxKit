@@ -1,5 +1,5 @@
 import { DXF_FOOTER, DXF_HEADER, MTG_CORNER_RADIUS, generateDxfRectangle } from "../pdf/dxfGenerator";
-import { shapePaths } from "./geometry";
+import { canLoop, shapePaths } from "./geometry";
 import { areaFillPaths } from "./patterns";
 import { MIN_AREA_POINTS, MIN_LINE_POINTS, type Point, type Shape } from "./types";
 
@@ -79,7 +79,7 @@ export function generateCardArtDxf(input: CardArtDxfInput): string {
         if (shape.hidden || shape.kind !== "line") continue;
         const [path] = shapePaths(shape);
         if (!path || path.length < MIN_LINE_POINTS) continue;
-        entities.push(polyline(path, shape.closed && path.length >= MIN_AREA_POINTS, CARD_ART_LAYERS.line, cardHeight));
+        entities.push(polyline(path, shape.closed && canLoop(shape.points), CARD_ART_LAYERS.line, cardHeight));
     }
 
     return [DXF_HEADER, ...entities, DXF_FOOTER].join("\n");

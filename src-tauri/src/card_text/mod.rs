@@ -5,6 +5,8 @@
 //! - Cutting out letters: split from their background within each region (`mask`).
 //! - Centre lines: the medial axis of each letter's outline, by the
 //!   `centerline` crate (`centreline`).
+//! - Pen paths: each centre line as the fewest straight lines and Bezier
+//!   curves within a set distance of it, as a pen tool draws them (`fit`).
 //!
 //! Every number it can be tuned by is in `Settings`. The sample card check at
 //! the end of this file runs the whole thing over a folder of cards and draws
@@ -12,6 +14,7 @@
 
 mod centreline;
 mod detect;
+mod fit;
 mod mask;
 mod settings;
 
@@ -46,26 +49,39 @@ fn typical_height(regions: &[Corners]) -> f32 {
 /// image pixels. Empty if nothing in the box looks like letters.
 /// `typical_height` is the card's usual text height; see `mask::word_mask`.
 /// `pen_width` is the width of the pen's line in image pixels, for where to
-/// stop the strokes' tips; see `centreline::trim_for_pen`.
-fn trace_region(image: &RgbImage, corners: &Corners, settings: &Settings, typical_height: f32, pen_width: f32) -> Vec<Stroke> {
+/// stop the strokes' tips; see `centreline::trim_for_pen`. `deviation` is how
+/// far, in image pixels, the paths may stray from the centre lines; see
+/// `fit::fit_stroke`.
+fn trace_region(
+    image: &RgbImage,
+    corners: &Corners,
+    settings: &Settings,
+    typical_height: f32,
+    pen_width: f32,
+    deviation: f32,
+) -> Vec<Stroke> {
     let Some(letters) = mask::word_mask(image, corners, settings, typical_height, true) else {
         return Vec::new();
     };
     let pen_radius = 0.5 * pen_width * letters.scale;
-    let mut strokes = centreline::strokes(&letters.ink, letters.stroke_width, settings, pen_radius);
+    let mut strokes = centreline::strokes(&letters.ink, letters.stroke_width, settings, pen_radius, deviation * letters.scale);
+    let to_image = |[x, y]: [f32; 2]| letters.to_image(x, y);
     for stroke in &mut strokes {
         for point in &mut stroke.points {
             [point.x, point.y] = letters.to_image(point.x, point.y);
+            point.handle_in = point.handle_in.map(to_image);
+            point.handle_out = point.handle_out.map(to_image);
         }
     }
     strokes
 }
 
 /// The strokes through the letters of each region, side by side, for a pen
-/// whose line is `pen_width` image pixels wide.
-pub fn trace_regions(image: &RgbImage, regions: &[Corners], settings: &Settings, pen_width: f32) -> Vec<Vec<Stroke>> {
+/// whose line is `pen_width` image pixels wide, straying at most `deviation`
+/// image pixels from the letters' centre lines.
+pub fn trace_regions(image: &RgbImage, regions: &[Corners], settings: &Settings, pen_width: f32, deviation: f32) -> Vec<Vec<Stroke>> {
     let typical = typical_height(regions);
-    regions.par_iter().map(|corners| trace_region(image, corners, settings, typical, pen_width)).collect()
+    regions.par_iter().map(|corners| trace_region(image, corners, settings, typical, pen_width, deviation)).collect()
 }
 
 /// Whether a region has enough letters in it to be worth tracing, rather
@@ -118,13 +134,14 @@ mod tests {
     /// PROXKIT_TEXT_OUT       the folder to draw into
     /// PROXKIT_TEXT_SETTINGS  optional changes to `Settings`, e.g. margin=0.8,corner=30
     /// PROXKIT_PEN_MM         the pen's line width in mm, 0.4 if not given
+    /// PROXKIT_DEVIATION_MM   how far paths may stray from centre lines in mm, 0.05 if not given
     ///
     /// cargo test --lib check_sample_cards -- --ignored --nocapture
     /// ```
     ///
     /// Each card gets `<name>.png`, faded, with the strokes traced in magenta -
-    /// curved as the editor curves them, squares at corner points and blue dots
-    /// at curve points - and each region's box: cyan if it traced, red if it
+    /// curved as the editor draws them, squares at corner anchors and blue dots
+    /// at smooth ones - and each region's box: cyan if it traced, red if it
     /// was not worth tracing (see `Settings::min_coverage`). `<name>.json` has
     /// the strokes' points. The editor never shows red regions, nor ones whose
     /// middle is in the bleed. Each red region gets
@@ -167,38 +184,16 @@ mod tests {
     }
 
     /// A stroke as the editor draws it, in short straight pieces: a cubic
-    /// through each pair of points, curving through curve points and leaving
-    /// corners a third of the way towards the next point, as the editor does.
+    /// between each pair of anchors, shaped by their handles.
     fn editor_curve(stroke: &Stroke) -> Vec<[[f32; 2]; 2]> {
-        let points: Vec<[f32; 2]> = stroke.points.iter().map(|p| [p.x, p.y]).collect();
-        let n = points.len();
-        let at = |i: i64| -> Option<usize> {
-            if stroke.closed {
-                Some(i.rem_euclid(n as i64) as usize)
-            } else {
-                (0..n as i64).contains(&i).then_some(i as usize)
-            }
-        };
+        let n = stroke.points.len();
         let spans = if stroke.closed { n } else { n.saturating_sub(1) };
         let mut pieces = Vec::new();
         for i in 0..spans {
-            let (a, b) = (i, (i + 1) % n);
-            let (p, q) = (points[a], points[b]);
-            let third = |from: [f32; 2], to: [f32; 2]| [from[0] + (to[0] - from[0]) / 3.0, from[1] + (to[1] - from[1]) / 3.0];
-            let control = |at_point: usize, previous: Option<usize>, next: Option<usize>, towards: [f32; 2]| -> [f32; 2] {
-                let here = points[at_point];
-                match (stroke.points[at_point].smooth, previous, next) {
-                    (true, Some(before), Some(after)) => {
-                        let (before, after) = (points[before], points[after]);
-                        let tangent = [(after[0] - before[0]) / 6.0, (after[1] - before[1]) / 6.0];
-                        let sign = if towards == after { 1.0 } else { -1.0 };
-                        [here[0] + sign * tangent[0], here[1] + sign * tangent[1]]
-                    }
-                    _ => third(here, towards),
-                }
-            };
-            let c1 = control(a, at(a as i64 - 1), at(a as i64 + 1), q);
-            let c2 = control(b, at(b as i64 - 1), at(b as i64 + 1), p);
+            let (a, b) = (stroke.points[i], stroke.points[(i + 1) % n]);
+            let (p, q) = ([a.x, a.y], [b.x, b.y]);
+            let c1 = a.handle_out.unwrap_or(p);
+            let c2 = b.handle_in.unwrap_or(q);
             let mut previous = p;
             for step in 1..=24 {
                 let t = step as f32 / 24.0;
@@ -227,18 +222,21 @@ mod tests {
         // A 0.4 mm pen, on a card with 3 mm bleed - or as PROXKIT_PEN_MM says.
         let pen_mm: f32 = std::env::var("PROXKIT_PEN_MM").ok().and_then(|v| v.parse().ok()).unwrap_or(0.4);
         let pen_width = pen_mm * image.width() as f32 / (63.0 + 2.0 * 3.0);
-        let traced = trace_regions(&image, &words, settings, pen_width);
+        let deviation_mm: f32 = std::env::var("PROXKIT_DEVIATION_MM").ok().and_then(|v| v.parse().ok()).unwrap_or(0.05);
+        let deviation = deviation_mm * image.width() as f32 / (63.0 + 2.0 * 3.0);
+        let traced = trace_regions(&image, &words, settings, pen_width, deviation);
         let typical = typical_height(&words);
         let empty: Vec<usize> = (0..words.len())
             .filter(|&i| traced[i].is_empty() || !worth_tracing(&image, &words[i], settings, typical))
             .collect();
         println!(
-            "{name}: {} regions found in {:?}, {} not worth tracing {:?}, {} strokes, {:?} in all",
+            "{name}: {} regions found in {:?}, {} not worth tracing {:?}, {} strokes, {} anchors, {:?} in all",
             words.len(),
             detected,
             empty.len(),
             empty,
             traced.iter().map(Vec::len).sum::<usize>(),
+            traced.iter().flatten().map(|stroke| stroke.points.len()).sum::<usize>(),
             started.elapsed()
         );
 
@@ -298,7 +296,11 @@ mod tests {
             .map(|stroke| {
                 serde_json::json!({
                     "closed": stroke.closed,
-                    "points": stroke.points.iter().map(|p| serde_json::json!([p.x, p.y, p.smooth])).collect::<Vec<_>>(),
+                    "points": stroke
+                        .points
+                        .iter()
+                        .map(|p| serde_json::json!({ "at": [p.x, p.y], "in": p.handle_in, "out": p.handle_out, "smooth": p.smooth }))
+                        .collect::<Vec<_>>(),
                 })
             })
             .collect();

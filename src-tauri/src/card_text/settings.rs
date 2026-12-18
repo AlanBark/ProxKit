@@ -57,11 +57,12 @@ pub struct Settings {
     /// transform. 1.5 drops the branches into square corners and keeps serifs.
     pub scale_axis: f32,
 
-    // The editor's points.
+    // Pen paths, from the centre lines.
     /// A centre line turning at least this many degrees turns a corner there.
     pub corner: f32,
-    /// Stretches of centre line longer than this many stroke widths are
-    /// straight, with a corner point at each end.
+    /// Stretches of centre line straight for at least this many stroke
+    /// widths are drawn as one straight line, anchors at each end. Shorter
+    /// near-straight stretches - the middle of an S - stay part of a curve.
     pub min_straight: f32,
     /// Lines meeting at a junction within this many degrees of straight on
     /// are one stroke - a T's bar - so the pen lifts less.
@@ -87,7 +88,7 @@ impl Default for Settings {
             centreline_tolerance: 0.3,
             scale_axis: 1.5,
             corner: 35.0,
-            min_straight: 1.0,
+            min_straight: 2.0,
             straight_through: 40.0,
         }
     }

@@ -1,10 +1,15 @@
 import { CARD_DIMENSIONS, type ImageSource } from "../../types/card";
 import { toImageRef, type ProjectImageRef } from "../project/format";
-import { setAllSmooth } from "./geometry";
-import { MIN_AREA_POINTS, MIN_LINE_POINTS, type Shape } from "./types";
+import { handlesFromCurvePoints, isClosed, shapeRings, withRings } from "./geometry";
+import { MIN_AREA_POINTS, MIN_LINE_POINTS, type Shape, type Vertex } from "./types";
 
 export const CARD_ART_FORMAT = "proxkit-card-art";
-export const CARD_ART_VERSION = 1;
+/**
+ * 2: points carry Bezier handles, as a pen tool's do. Version 1 files bent
+ * their paths through curve points by a rule instead; they are read by
+ * working out the handles that rule gave.
+ */
+export const CARD_ART_VERSION = 2;
 /**
  * Its own extension rather than `.proxkit`, so card art sits in the same
  * projects folder without builds that predate it listing it as unreadable.
@@ -79,10 +84,17 @@ function isOptionalBoolean(value: unknown): boolean {
     return value === undefined || typeof value === "boolean";
 }
 
+function isPoint(value: unknown): boolean {
+    return isRecord(value) && isFiniteNumber(value.x) && isFiniteNumber(value.y);
+}
+
 function isPointList(value: unknown, minimum: number): boolean {
     return Array.isArray(value)
         && value.length >= minimum
-        && value.every((p) => isRecord(p) && isFiniteNumber(p.x) && isFiniteNumber(p.y) && isOptionalBoolean(p.smooth));
+        && value.every((p) => isPoint(p)
+            && isOptionalBoolean(p.smooth)
+            && (p.handleIn === undefined || isPoint(p.handleIn))
+            && (p.handleOut === undefined || isPoint(p.handleOut)));
 }
 
 function isNumberRecord(value: unknown): boolean {
@@ -138,15 +150,20 @@ function checkShape(value: unknown, index: number): void {
 }
 
 /**
- * Brings a shape from an earlier file up to date.
+ * Brings a shape from a version 1 file up to date.
  *
- * The first files marked a whole shape smooth; points now say so for
- * themselves, so a smooth shape becomes one whose points are all curve points.
+ * The very first files marked a whole shape smooth, and later ones each
+ * point; either way a curve point bent the path through it as a Catmull-Rom
+ * curve, which is a Bezier curve with handles worked out from its
+ * neighbours. Those handles are worked out here, so it is drawn just as it was.
  */
 function upgradeShape(shape: Shape & { smooth?: boolean }): Shape {
-    if (shape.smooth === undefined) return shape;
     const { smooth, ...rest } = shape;
-    return smooth ? setAllSmooth(rest, true) : rest;
+    const closed = isClosed(rest);
+    return withRings(rest, shapeRings(rest).map((ring) => {
+        const marked: Vertex[] = smooth === undefined ? ring : ring.map((v) => (smooth ? { ...v, smooth: true } : v));
+        return handlesFromCurvePoints(marked, closed);
+    }));
 }
 
 /**
@@ -188,7 +205,7 @@ export function parseCardArt(json: string): CardArtFile {
     if (!Array.isArray(parsed.shapes)) throw damaged("its shapes");
 
     parsed.shapes.forEach(checkShape);
-    const shapes = (parsed.shapes as Shape[]).map(upgradeShape);
+    const shapes = parsed.version < 2 ? (parsed.shapes as Shape[]).map(upgradeShape) : (parsed.shapes as Shape[]);
     if (new Set(shapes.map((shape) => shape.id)).size !== shapes.length) throw damaged("its shapes");
 
     return { ...parsed, shapes } as unknown as CardArtFile;

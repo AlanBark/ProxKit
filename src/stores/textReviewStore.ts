@@ -20,13 +20,33 @@ export const MIN_PEN_WIDTH = 0.05;
 export const MAX_PEN_WIDTH = 2;
 const PEN_WIDTH_KEY = "proxkit.cardArt.penWidth";
 
-/** The pen width last used, from the last session. */
-function savedPenWidth(): number {
+/**
+ * How far a traced path may stray from a letter's centre line, in mm: an
+ * eighth of a fine pen's line, too little to see once drawn, and enough to
+ * smooth the pixels' steps out of the curves.
+ */
+export const DEFAULT_DEVIATION = 0.05;
+export const MIN_DEVIATION = 0.005;
+export const MAX_DEVIATION = 0.5;
+const DEVIATION_KEY = "proxkit.cardArt.deviation";
+
+/** A setting from the last session, if it is in range. */
+function saved(key: string, min: number, max: number, fallback: number): number {
     try {
-        const saved = Number(localStorage.getItem(PEN_WIDTH_KEY));
-        return saved >= MIN_PEN_WIDTH && saved <= MAX_PEN_WIDTH ? saved : DEFAULT_PEN_WIDTH;
+        const value = localStorage.getItem(key);
+        const number = value === null ? NaN : Number(value);
+        return number >= min && number <= max ? number : fallback;
     } catch {
-        return DEFAULT_PEN_WIDTH;
+        return fallback;
+    }
+}
+
+/** Keeps a setting for next session, if it can. */
+function keep(key: string, value: number): void {
+    try {
+        localStorage.setItem(key, String(value));
+    } catch {
+        // Not kept for next time, then; this session still has it.
     }
 }
 
@@ -47,6 +67,11 @@ interface TextReviewState {
      * it is the user's pen, not the card's.
      */
     penWidth: number;
+    /**
+     * How far a traced path may stray from a letter's centre line, in mm -
+     * larger takes fewer anchors. Kept between reviews and sessions too.
+     */
+    deviation: number;
 
     /** Finds the words on the image, replacing any review under way. */
     start: (imagePath: string, bleed: number) => Promise<void>;
@@ -57,6 +82,7 @@ interface TextReviewState {
     undo: () => void;
     redo: () => void;
     setPenWidth: (mm: number) => void;
+    setDeviation: (mm: number) => void;
     /**
      * Traces the words left, on a card with `bleed` mm round it. Null if the
      * review ended or tracing failed.
@@ -85,16 +111,19 @@ let run = 0;
 
 export const useTextReviewStore = create<TextReviewState>((set, get) => ({
     ...idle,
-    penWidth: savedPenWidth(),
+    penWidth: saved(PEN_WIDTH_KEY, MIN_PEN_WIDTH, MAX_PEN_WIDTH, DEFAULT_PEN_WIDTH),
+    deviation: saved(DEVIATION_KEY, MIN_DEVIATION, MAX_DEVIATION, DEFAULT_DEVIATION),
 
     setPenWidth: (mm) => {
         const penWidth = Math.min(MAX_PEN_WIDTH, Math.max(MIN_PEN_WIDTH, mm));
-        try {
-            localStorage.setItem(PEN_WIDTH_KEY, String(penWidth));
-        } catch {
-            // Not kept for next time, then; this session still has it.
-        }
+        keep(PEN_WIDTH_KEY, penWidth);
         set({ penWidth });
+    },
+
+    setDeviation: (mm) => {
+        const deviation = Math.min(MAX_DEVIATION, Math.max(MIN_DEVIATION, mm));
+        keep(DEVIATION_KEY, deviation);
+        set({ deviation });
     },
 
     start: async (imagePath, bleed) => {
@@ -150,12 +179,17 @@ export const useTextReviewStore = create<TextReviewState>((set, get) => ({
     }),
 
     trace: async (bleed) => {
-        const { status, imagePath, size, words, penWidth } = get();
+        const { status, imagePath, size, words, penWidth, deviation } = get();
         if (status !== "reviewing" || !imagePath || !size || words.length === 0) return null;
         const mine = ++run;
         set({ status: "tracing", error: null });
         try {
-            const traced = await traceCardText(imagePath, words, cardToImageLength(penWidth, size, bleed));
+            const traced = await traceCardText(
+                imagePath,
+                words,
+                cardToImageLength(penWidth, size, bleed),
+                cardToImageLength(deviation, size, bleed)
+            );
             if (mine !== run) return null;
             if (traced.width !== size.width || traced.height !== size.height) {
                 set({ status: "reviewing", error: "The card image changed since the text was found. Find it again." });
