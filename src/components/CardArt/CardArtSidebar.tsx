@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useNavigate } from "react-router";
 import { Button, NumberInput, Switch, Tooltip } from "@heroui/react";
 import {
@@ -12,13 +12,13 @@ import { textStyles } from "../../theme/classNames";
 import { useCardArtStore } from "../../stores/cardArtStore";
 import { useAppSettingsStore } from "../../stores/appSettingsStore";
 import { useCardArtProject } from "../../hooks/useCardArtProject";
-import { useCardArtExport } from "../../hooks/useCardArtExport";
+import { fileBase, useCardArtExport } from "../../hooks/useCardArtExport";
 import type { SaveState } from "../../hooks/useProjectAutosave";
 import type { ImageSource } from "../../types/card";
-import { basename, dirname } from "../../utils/paths";
+import { basename } from "../../utils/paths";
 import { cardNameFromPath } from "../../utils/cardArt/images";
 import { pickCardImage } from "../../utils/cardArt/pickImage";
-import { hasDrawableShapes } from "../../utils/cardArt/dxf";
+import { dxfFileName, dxfParts, type DxfPart } from "../../utils/cardArt/dxf";
 import { adjustingAreas } from "../../utils/cardArt/renderImage";
 import { CARD_ART_EXTENSION } from "../../utils/cardArt/format";
 
@@ -144,6 +144,23 @@ function plural(count: number, word: string): string {
     return `${count} ${word}${count === 1 ? "" : "s"}`;
 }
 
+/** The DXF files Save DXF writes, each by the colour it is shown in. */
+function DxfFileList({ parts, base }: { parts: DxfPart[]; base: string }) {
+    return (
+        <ul className="flex flex-col gap-1" aria-label="DXF files">
+            {parts.map((part) => (
+                <li key={part.name} className="flex items-center gap-2 text-xs min-w-0">
+                    <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ backgroundColor: part.colour }} />
+                    <span className={`truncate ${textStyles.primary}`}>{dxfFileName(base, part)}</span>
+                    <span className="ml-auto shrink-0 opacity-60">
+                        {plural(part.ids.length, part.kind === "lines" ? "line" : "area")}
+                    </span>
+                </li>
+            ))}
+        </ul>
+    );
+}
+
 /** What can be done with several shapes selected at once. */
 function SelectedShapes({ ids }: { ids: string[] }) {
     const shapes = useCardArtStore((state) => state.shapes);
@@ -202,7 +219,7 @@ export function CardArtSidebar({ saveState }: { saveState: SaveState }) {
     const setIncludeCardOutline = useCardArtStore((state) => state.setIncludeCardOutline);
 
     const { saveAs, isBusy: isSavingProject } = useCardArtProject();
-    const { exportDxf, exportImage, busy, error: exportError, savedPath } = useCardArtExport();
+    const { exportDxf, exportImage, busy, error: exportError, saved } = useCardArtExport();
     const [isSaveOpen, setIsSaveOpen] = useState(false);
     // Remounts the save dialog each time, so it starts from the card's name.
     const [saveDialogKey, setSaveDialogKey] = useState(0);
@@ -212,7 +229,8 @@ export function CardArtSidebar({ saveState }: { saveState: SaveState }) {
     const suggestedName = imageName(image) ?? "";
     const hasWork = !!image || !!missingImage || shapes.length > 0;
     const exportName = projectName ?? (suggestedName || "card-art");
-    const canDraw = hasDrawableShapes(shapes);
+    const parts = useMemo(() => dxfParts(shapes), [shapes]);
+    const canDraw = parts.length > 0;
     const changesArt = adjustingAreas(shapes).length > 0;
 
     // An unsaved project has no file to go back to, so leaving discards it.
@@ -287,7 +305,7 @@ export function CardArtSidebar({ saveState }: { saveState: SaveState }) {
                         >
                             <span className="flex items-center justify-center gap-2">
                                 <Download className="w-5 h-5" />
-                                Save DXF
+                                {parts.length > 1 ? "Save DXFs" : "Save DXF"}
                             </span>
                         </Button>
                         <Button
@@ -304,18 +322,28 @@ export function CardArtSidebar({ saveState }: { saveState: SaveState }) {
                         </Button>
                     </div>
 
+                    {canDraw && (
+                        <div className="flex flex-col gap-2">
+                            <span className="text-xs opacity-60">
+                                A DXF for each colour of area, and one for the lines - a job each in
+                                Studio. Give areas for the same job the same colour.
+                            </span>
+                            <DxfFileList parts={parts} base={fileBase(exportName)} />
+                        </div>
+                    )}
+
                     <Switch size="sm" isSelected={includeCardOutline} onValueChange={setIncludeCardOutline}>
-                        Include the card outline in the DXF
+                        Include the card outline in each DXF
                     </Switch>
                     <span className="text-xs opacity-60 -mt-2">
-                        For lining the sketch up with the card in Studio. Coordinates start at the
-                        card's bottom-left corner.
+                        For lining the files up with the card, and with each other, in Studio.
+                        Coordinates start at the card's bottom-left corner.
                     </span>
 
                     {exportError && <p className="text-sm text-danger break-words">{exportError}</p>}
-                    {savedPath && !exportError && (
+                    {saved && !exportError && (
                         <p className="text-sm text-success break-words">
-                            Saved {basename(savedPath)} to {dirname(savedPath) ?? "disk"}
+                            Saved {saved.names.join(", ")} to {saved.folder || "disk"}
                         </p>
                     )}
                 </div>

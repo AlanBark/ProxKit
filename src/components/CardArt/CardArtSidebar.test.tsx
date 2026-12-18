@@ -1,10 +1,11 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { CardArtSidebar } from "./CardArtSidebar";
 import { useCardArtStore } from "../../stores/cardArtStore";
-import type { AreaShape } from "../../utils/cardArt/types";
+import { AREA_COLOURS } from "../../utils/cardArt/shapes";
+import type { AreaShape, LineShape } from "../../utils/cardArt/types";
 
 const store = () => useCardArtStore.getState();
 
@@ -111,7 +112,26 @@ describe("CardArtSidebar", () => {
         const swatches = screen.getAllByRole("radio");
         expect(swatches.filter((swatch) => swatch.getAttribute("aria-checked") === "true")).toHaveLength(1);
         fireEvent.click(swatches[3]);
-        expect(store().shapes[0]).toMatchObject({ colour: swatches[3].getAttribute("aria-label") });
+        expect(swatches[3].getAttribute("aria-label")).toBe("violet");
+        expect(store().shapes[0]).toMatchObject({ colour: AREA_COLOURS[3] });
+    });
+
+    it("lists a DXF file for each colour of area, and one for the lines", () => {
+        const line: LineShape = { id: "l", kind: "line", name: "Line 1", points: [{ x: 5, y: 5 }, { x: 9, y: 9 }], closed: false };
+        act(() => store().commit(() => [
+            { ...frame, colour: AREA_COLOURS[0] },
+            { ...frame, id: "a2", name: "A2", colour: AREA_COLOURS[1] },
+            line,
+            { ...frame, id: "a3", name: "A3", colour: AREA_COLOURS[0] },
+        ]));
+        renderSidebar();
+        const files = within(screen.getByRole("list", { name: "DXF files" })).getAllByRole("listitem");
+        expect(files.map((file) => file.textContent)).toEqual([
+            "card-art - cyan.dxf2 areas",
+            "card-art - orange.dxf1 area",
+            "card-art - lines.dxf1 line",
+        ]);
+        expect(screen.getByText("Save DXFs")).toBeTruthy();
     });
 
     it("shows how many shapes are selected and deletes them together", () => {

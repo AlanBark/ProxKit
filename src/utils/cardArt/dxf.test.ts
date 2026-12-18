@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { CARD_ART_LAYERS, generateCardArtDxf } from "./dxf";
+import { CARD_ART_LAYERS, dxfFileName, dxfParts, generateCardArtDxf } from "./dxf";
+import { AREA_COLOURS } from "./shapes";
 import type { AreaShape, LineShape, Shape } from "./types";
 
 const CARD = { cardWidth: 63, cardHeight: 88 };
@@ -137,6 +138,56 @@ describe("generateCardArtDxf", () => {
         expect(outline.points).toContainEqual({ x: 30, y: 68 });
         // The edge between the two top corners stays one straight segment.
         expect(outline.points.slice(0, 2)).toEqual([{ x: 10, y: 78 }, { x: 30, y: 78 }]);
+    });
+});
+
+describe("dxfParts", () => {
+    const cyan = { ...box, colour: AREA_COLOURS[0] };
+    const orange = { ...box, id: "o", colour: AREA_COLOURS[1], rings: [[{ x: 10, y: 40 }, { x: 30, y: 40 }, { x: 30, y: 50 }]] };
+
+    it("gives each colour of area a file, and the lines one of their own", () => {
+        const parts = dxfParts([line, cyan, orange, { ...cyan, id: "c2" }, { ...line, id: "l2" }]);
+        expect(parts.map((part) => [part.name, part.ids])).toEqual([
+            ["cyan", ["a", "c2"]],
+            ["orange", ["o"]],
+            ["lines", ["l", "l2"]],
+        ]);
+        expect(dxfFileName("Tower", parts[0])).toBe("Tower - cyan.dxf");
+        expect(dxfFileName("Tower", parts[2])).toBe("Tower - lines.dxf");
+    });
+
+    it("makes no file for shapes that draw nothing", () => {
+        expect(dxfParts([{ ...line, hidden: true }, { ...cyan, fill: { type: "none", params: {} }, outline: false }])).toEqual([]);
+        // An outline alone is something to draw.
+        expect(dxfParts([{ ...cyan, fill: { type: "none", params: {} } }])).toHaveLength(1);
+    });
+
+    it("draws only its own shapes in each file, each with the card outline to line them up", () => {
+        const shapes = [cyan, orange, line];
+        const files = dxfParts(shapes).map((part) => generateCardArtDxf({ ...CARD, shapes, only: part.ids, includeCardOutline: true }));
+        const [cyanFile, orangeFile, linesFile] = files.map((file) => polylines(file).filter((p) => p.layer !== CARD_ART_LAYERS.card));
+
+        expect(cyanFile.some((p) => p.points.some((q) => q.y < 60))).toBe(false);
+        expect(orangeFile.every((p) => p.points.every((q) => q.y <= 48 + 1e-6))).toBe(true);
+        expect(linesFile.map((p) => p.layer)).toEqual([CARD_ART_LAYERS.line]);
+        for (const file of files) expect(file).toContain(CARD_ART_LAYERS.card);
+    });
+
+    it("leaves a gap in a file's fill where an area in another file sits on top", () => {
+        const over: AreaShape = {
+            ...box,
+            id: "b",
+            colour: AREA_COLOURS[1],
+            rings: [[{ x: 20, y: 5 }, { x: 40, y: 5 }, { x: 40, y: 25 }, { x: 20, y: 25 }]],
+        };
+        const shapes = [cyan, over];
+        const [under] = dxfParts(shapes);
+        const fill = polylines(generateCardArtDxf({ ...CARD, shapes, only: under.ids, includeCardOutline: false }))
+            .filter((p) => p.layer === CARD_ART_LAYERS.areaFill);
+        expect(fill.length).toBeGreaterThan(0);
+        for (const path of fill) {
+            for (const p of path.points) expect(p.x).toBeLessThanOrEqual(20 + 1e-6);
+        }
     });
 });
 

@@ -18,7 +18,7 @@ import {
     shapeRings, shapesInside, splitSegment, translateShape,
 } from "../../utils/cardArt/geometry";
 import { areaFillPaths, areasAbove } from "../../utils/cardArt/patterns";
-import { AREA_COLOURS, areaColours } from "../../utils/cardArt/shapes";
+import { AREA_COLOURS, LINE_COLOUR, areaColours } from "../../utils/cardArt/shapes";
 import { adjustmentMatrix, changesImage, matrixValues } from "../../utils/cardArt/adjust";
 import { adjustingAreas } from "../../utils/cardArt/renderImage";
 import { createArea, createLine } from "../../utils/cardArt/shapes";
@@ -55,7 +55,6 @@ const PEN_PREVIEW_MM = 0.3;
  */
 const LINE_PX = 1.5;
 
-const LINE_COLOUR = "#f472b6";
 const DRAFT_COLOUR = "#facc15";
 const HANDLE_STROKE = "#0ea5e9";
 

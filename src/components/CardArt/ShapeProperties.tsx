@@ -8,7 +8,7 @@ import {
     withAdjustment, withImageAdjust,
 } from "../../utils/cardArt/adjust";
 import { canLoop, curveCount, hasHandles, setAllSmooth, shapeRings } from "../../utils/cardArt/geometry";
-import { AREA_COLOURS, areaColours } from "../../utils/cardArt/shapes";
+import { AREA_COLOURS, areaColours, colourName } from "../../utils/cardArt/shapes";
 import type { AreaShape, Shape } from "../../utils/cardArt/types";
 
 type ShapeChange = (shape: Shape) => Shape;
@@ -309,7 +309,10 @@ function PathControls({ shape, update }: { shape: Shape; update: (change: ShapeC
     );
 }
 
-/** The colour an area is shown in, to tell it from the areas round it. */
+/**
+ * The colour an area is shown in, to tell it from the areas round it - and
+ * the DXF file it is saved to, which areas of the same colour share.
+ */
 function ColourPicker({ area, update }: { area: AreaShape; update: (change: ShapeChange) => void }) {
     const shapes = useCardArtStore((state) => state.shapes);
     const current = areaColours(shapes).get(area.id);
@@ -322,8 +325,8 @@ function ColourPicker({ area, update }: { area: AreaShape; update: (change: Shap
                     type="button"
                     role="radio"
                     aria-checked={colour === current}
-                    aria-label={colour}
-                    title="Shown in this colour on the card - the pen is the same"
+                    aria-label={colourName(colour)}
+                    title={`${colourName(colour)} - saved to the ${colourName(colour)} DXF, with the other ${colourName(colour)} areas`}
                     onClick={() => update(forArea((a) => ({ ...a, colour })))}
                     className={`w-5 h-5 rounded-full cursor-pointer transition ${colour === current ? "ring-2 ring-offset-2 ring-offset-(--bg-surface) ring-white" : "opacity-70 hover:opacity-100"}`}
                     style={{ backgroundColor: colour }}

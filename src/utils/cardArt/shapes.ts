@@ -29,11 +29,31 @@ export function nextGroupName(prefix: string, shapes: Shape[]): string {
 
 /**
  * Colours areas are shown in on the canvas, so each can be told from the
- * next - the tower from the background round it. Only for the screen: the
- * pen draws them all the same. None are near the lines' pink or the yellow of
- * a shape being drawn.
+ * next - the tower from the background round it. The colour also picks the
+ * DXF file an area is saved to, one per colour, so areas meant for one job on
+ * the cutter - embossing, or ink - share a colour. None are near the lines'
+ * pink or the yellow of a shape being drawn.
  */
 export const AREA_COLOURS = ["#22d3ee", "#fb923c", "#a3e635", "#a78bfa", "#f87171", "#34d399", "#60a5fa"] as const;
+
+/** What each area colour is called, as in the names of the DXF files. */
+const COLOUR_NAMES: Record<string, string> = {
+    "#22d3ee": "cyan",
+    "#fb923c": "orange",
+    "#a3e635": "lime",
+    "#a78bfa": "violet",
+    "#f87171": "red",
+    "#34d399": "green",
+    "#60a5fa": "blue",
+};
+
+/** The colour lines are shown in. */
+export const LINE_COLOUR = "#f472b6";
+
+/** A colour's name, or for one not in the list, its hex digits. */
+export function colourName(colour: string): string {
+    return COLOUR_NAMES[colour.toLowerCase()] ?? (colour.replace(/[^0-9a-z]/gi, "") || "areas");
+}
 
 /** The colour for a new area: the first not yet used, or the least used once all are. */
 export function nextAreaColour(shapes: Shape[]): string {

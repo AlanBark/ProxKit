@@ -72,7 +72,10 @@ export interface AreaShape extends ShapeBase {
     fill: AreaFill;
     /** Whether the boundary is drawn as well as the fill. */
     outline: boolean;
-    /** The colour it is shown in on the canvas, as a CSS hex colour. Only for the screen. */
+    /**
+     * The colour it is shown in on the canvas, as a CSS hex colour. Areas of
+     * one colour are saved to one DXF file.
+     */
     colour?: string;
     /**
      * Changes to the card image inside the area, by setting key - see
