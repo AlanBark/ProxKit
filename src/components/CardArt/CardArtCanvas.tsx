@@ -2,7 +2,7 @@ import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import type { PointerEvent as ReactPointerEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { Button, Tooltip } from "@heroui/react";
 import {
-    Contrast, Hand, Maximize, MousePointer2, PenLine, Pentagon, Redo2, ScanText, Scissors, Undo2, ZoomIn, ZoomOut,
+    Contrast, Eye, Hand, Maximize, MousePointer2, PenLine, Pentagon, Redo2, ScanText, Scissors, Undo2, ZoomIn, ZoomOut,
 } from "lucide-react";
 import { useCardArtStore, type CardArtTool } from "../../stores/cardArtStore";
 import { useTextReviewStore } from "../../stores/textReviewStore";
@@ -18,6 +18,7 @@ import {
     shapeRings, shapesInside, splitSegment, translateShape,
 } from "../../utils/cardArt/geometry";
 import { areaFillPaths } from "../../utils/cardArt/patterns";
+import { AREA_COLOURS, areaColours } from "../../utils/cardArt/shapes";
 import { adjustmentMatrix, changesImage, matrixValues } from "../../utils/cardArt/adjust";
 import { adjustingAreas } from "../../utils/cardArt/renderImage";
 import { createArea, createLine } from "../../utils/cardArt/shapes";
@@ -54,7 +55,6 @@ const PEN_PREVIEW_MM = 0.3;
  */
 const LINE_PX = 1.5;
 
-const AREA_COLOUR = "#22d3ee";
 const LINE_COLOUR = "#f472b6";
 const DRAFT_COLOUR = "#facc15";
 const HANDLE_STROKE = "#0ea5e9";
@@ -244,9 +244,14 @@ function SelectionBox({ corners: [a, b] }: { corners: [Point, Point] }) {
 
 /**
  * One shape as it will be drawn: fill and outline at pen width, plus a faint
- * tint (areas) or a wide invisible stroke (lines) to click on.
+ * tint (areas) or a wide invisible stroke (lines) to click on. Areas are each
+ * shown in their own `colour`.
  */
-const ShapeView = memo(function ShapeView({ shape, selected }: { shape: Shape; selected: boolean }) {
+const ShapeView = memo(function ShapeView({ shape, selected, colour }: {
+    shape: Shape;
+    selected: boolean;
+    colour: string;
+}) {
     const fill = useMemo(() => (shape.kind === "area" ? areaFillPaths(shape) : []), [shape]);
     // Drawn as the curves they are, not flattened.
     const outline = useMemo(() => shapeData(shape), [shape]);
@@ -260,16 +265,18 @@ const ShapeView = memo(function ShapeView({ shape, selected }: { shape: Shape; s
             <g>
                 <path
                     d={boundary}
-                    fill={AREA_COLOUR}
+                    fill={colour}
                     fillOpacity={tint}
                     fillRule="evenodd"
+                    // Only the card is drawn on.
+                    clipPath={`url(#${CLIP_ID})`}
                     data-shape={shape.id}
                 />
                 {fill.length > 0 && (
                     <path
                         d={fill.map((segment) => polylineData(segment, false)).join("")}
                         fill="none"
-                        stroke={AREA_COLOUR}
+                        stroke={colour}
                         strokeWidth={PEN_PREVIEW_MM}
                         strokeLinecap="round"
                         pointerEvents="none"
@@ -279,7 +286,7 @@ const ShapeView = memo(function ShapeView({ shape, selected }: { shape: Shape; s
                     <path
                         d={boundary}
                         fill="none"
-                        stroke={AREA_COLOUR}
+                        stroke={colour}
                         strokeWidth={PEN_PREVIEW_MM}
                         strokeLinejoin="round"
                         pointerEvents="none"
@@ -289,7 +296,7 @@ const ShapeView = memo(function ShapeView({ shape, selected }: { shape: Shape; s
                     <path
                         d={boundary}
                         fill="none"
-                        stroke={AREA_COLOUR}
+                        stroke={colour}
                         strokeOpacity={0.7}
                         strokeWidth={1}
                         strokeDasharray="4 3"
@@ -649,6 +656,7 @@ export function CardArtCanvas() {
     const preview = useCardArtStore((s) => s.preview);
     const endPreview = useCardArtStore((s) => s.endPreview);
     const undo = useCardArtStore((s) => s.undo);
+    const createBackground = useCardArtStore((s) => s.createBackground);
     const redo = useCardArtStore((s) => s.redo);
 
     const reviewStatus = useTextReviewStore((s) => s.status);
@@ -668,6 +676,8 @@ export function CardArtCanvas() {
     const imageUrl = useMemo(() => toDisplayUrl(image), [image]);
     const imageFailed = !!imageUrl && failedUrl === imageUrl;
     const layers = useMemo(() => adjustedLayers(shapes), [shapes]);
+    const colours = useMemo(() => areaColours(shapes), [shapes]);
+    const hiddenCount = shapes.filter((shape) => shape.hidden).length;
 
     const activeView = view ?? (size && size.width > 0 && size.height > 0
         ? fitView(size.width, size.height, bleed)
@@ -937,6 +947,12 @@ export function CardArtCanvas() {
             if (key.toLowerCase() === "t") {
                 if (tool === "text") cancelReview();
                 else startText();
+                return;
+            }
+
+            if (key.toLowerCase() === "b") {
+                // The background round the selected areas, as a new area.
+                if (tool === "select") createBackground();
                 return;
             }
 
@@ -1391,7 +1407,12 @@ export function CardArtCanvas() {
                         />
 
                         {orderedShapes.map((shape) => (
-                            <ShapeView key={shape.id} shape={shape} selected={chosen.has(shape.id)} />
+                            <ShapeView
+                                key={shape.id}
+                                shape={shape}
+                                selected={chosen.has(shape.id)}
+                                colour={colours.get(shape.id) ?? AREA_COLOURS[0]}
+                            />
                         ))}
 
                         {selected && !selected.hidden && tool !== "pan" && tool !== "text" && (
@@ -1493,6 +1514,19 @@ export function CardArtCanvas() {
                 <IconButton name="Fit" keys="F" onPress={() => setView(null)}>
                     <Maximize className="w-4 h-4" />
                 </IconButton>
+                {hiddenCount > 0 && (
+                    <IconButton
+                        name={`Show ${hiddenCount} hidden shape${hiddenCount === 1 ? "" : "s"}`}
+                        onPress={() => commit((list) => list.map((shape) => {
+                            if (!shape.hidden) return shape;
+                            const shown = { ...shape };
+                            delete shown.hidden;
+                            return shown;
+                        }))}
+                    >
+                        <Eye className="w-4 h-4" />
+                    </IconButton>
+                )}
                 <IconButton name="Dim art" isActive={dimArt} onPress={() => setDimArt((dim) => !dim)}>
                     <Contrast className="w-4 h-4" />
                 </IconButton>

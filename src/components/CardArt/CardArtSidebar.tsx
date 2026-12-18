@@ -2,8 +2,7 @@ import { useState } from "react";
 import { useNavigate } from "react-router";
 import { Button, NumberInput, Switch, Tooltip } from "@heroui/react";
 import {
-    AlertTriangle, Check, ChevronRight, CloudDownload, Download, Eye, EyeOff, FolderOpen, ImageDown,
-    Library, PenLine, Pentagon, Save, SunDim,
+    AlertTriangle, Blend, Check, ChevronRight, CloudDownload, Download, EyeOff, FolderOpen, ImageDown, Library, Save,
 } from "lucide-react";
 import { Box } from "../Box";
 import { SaveProjectModal } from "../Settings/SaveProjectModal";
@@ -20,11 +19,8 @@ import { basename, dirname } from "../../utils/paths";
 import { cardNameFromPath } from "../../utils/cardArt/images";
 import { pickCardImage } from "../../utils/cardArt/pickImage";
 import { hasDrawableShapes } from "../../utils/cardArt/dxf";
-import { getPattern } from "../../utils/cardArt/patterns";
-import { changesImage } from "../../utils/cardArt/adjust";
 import { adjustingAreas } from "../../utils/cardArt/renderImage";
 import { CARD_ART_EXTENSION } from "../../utils/cardArt/format";
-import type { Shape } from "../../utils/cardArt/types";
 
 const EXTENSION_PATTERN = new RegExp(`\\.${CARD_ART_EXTENSION}$`, "i");
 
@@ -144,94 +140,51 @@ function CardImagePanel() {
     );
 }
 
-function shapeDetail(shape: Shape): string {
-    if (shape.kind === "line") return shape.closed ? "Loop" : "Line";
-    const fill = getPattern(shape.fill.type)?.label ?? "Unknown fill";
-    const holes = shape.rings.length - 1;
-    return holes > 0 ? `${fill} · ${holes} hole${holes === 1 ? "" : "s"}` : fill;
-}
-
-/** Every shape, in drawing order. Clicking one selects it; Shift or Ctrl adds it to the selection. */
-function ShapeList() {
-    const shapes = useCardArtStore((state) => state.shapes);
-    const selectedIds = useCardArtStore((state) => state.selectedIds);
-    const select = useCardArtStore((state) => state.select);
-    const selectShapes = useCardArtStore((state) => state.selectShapes);
-    const commit = useCardArtStore((state) => state.commit);
-
-    if (shapes.length === 0) {
-        return (
-            <p className="text-sm opacity-60">
-                Nothing traced yet. Use the area tool (A) to outline a region to fill, the line
-                tool (L) to draw a stroke, or the text tool (T) to trace the card's text.
-            </p>
-        );
-    }
-
-    return (
-        <ul className="flex flex-col gap-1">
-            {shapes.map((shape) => {
-                const isSelected = selectedIds.includes(shape.id);
-                return (
-                    <li
-                        key={shape.id}
-                        className={`flex items-center gap-1 rounded-md pr-1 transition ${isSelected ? "bg-primary/20" : "hover:bg-(--bg-hover)"}`}
-                    >
-                        <button
-                            type="button"
-                            aria-pressed={isSelected}
-                            onClick={(event) => {
-                                if (event.shiftKey || event.ctrlKey || event.metaKey) selectShapes([shape.id], "toggle");
-                                else select(shape.id);
-                            }}
-                            className={`grow min-w-0 flex items-center gap-2 px-2 py-1.5 text-left cursor-pointer ${shape.hidden ? "opacity-50" : ""}`}
-                        >
-                            {shape.kind === "area"
-                                ? <Pentagon className="w-4 h-4 shrink-0 text-cyan-400" />
-                                : <PenLine className="w-4 h-4 shrink-0 text-pink-400" />}
-                            <span className={`truncate text-sm ${textStyles.primary}`}>
-                                {shape.name || "Untitled"}
-                            </span>
-                            {shape.kind === "area" && changesImage(shape.adjust) && (
-                                <span title="Image adjusted" className="shrink-0 flex">
-                                    <SunDim className="w-3.5 h-3.5 text-warning" />
-                                </span>
-                            )}
-                            <span className="ml-auto shrink-0 text-xs opacity-50">{shapeDetail(shape)}</span>
-                        </button>
-                        <button
-                            type="button"
-                            aria-label={shape.hidden ? `Show ${shape.name}` : `Hide ${shape.name}`}
-                            title={shape.hidden ? "Show" : "Hide"}
-                            onClick={() => commit((list) => list.map((s) => (
-                                s.id === shape.id ? { ...s, hidden: !s.hidden } : s
-                            )))}
-                            className="p-1 rounded opacity-60 hover:opacity-100 cursor-pointer"
-                        >
-                            {shape.hidden ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                        </button>
-                    </li>
-                );
-            })}
-        </ul>
-    );
+function plural(count: number, word: string): string {
+    return `${count} ${word}${count === 1 ? "" : "s"}`;
 }
 
 /** What can be done with several shapes selected at once. */
 function SelectedShapes({ ids }: { ids: string[] }) {
+    const shapes = useCardArtStore((state) => state.shapes);
     const commit = useCardArtStore((state) => state.commit);
     const select = useCardArtStore((state) => state.select);
+    const createBackground = useCardArtStore((state) => state.createBackground);
+    const chosen = new Set(ids);
+    const areas = shapes.filter((shape) => shape.kind === "area" && chosen.has(shape.id)).length;
+
+    const hide = () => {
+        commit((list) => list.map((shape) => (chosen.has(shape.id) ? { ...shape, hidden: true } : shape)));
+        select(null);
+    };
     const remove = () => {
-        const gone = new Set(ids);
-        commit((list) => list.filter((shape) => !gone.has(shape.id)));
+        commit((list) => list.filter((shape) => !chosen.has(shape.id)));
         select(null);
     };
     return (
-        <div className="flex items-center gap-2">
-            <span className={`text-sm ${textStyles.secondary}`}>{ids.length} shapes selected</span>
-            <Button size="sm" color="danger" variant="flat" className="ml-auto" onPress={remove}>
-                Delete {ids.length}
-            </Button>
+        <div className="flex flex-col gap-3">
+            <span className={`text-sm ${textStyles.secondary}`}>
+                {plural(ids.length, "shape")} selected{areas > 0 && areas < ids.length ? `, ${plural(areas, "area")}` : ""}
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+                {areas > 0 && (
+                    <Button size="sm" variant="flat" startContent={<Blend className="w-4 h-4" />} onPress={createBackground}>
+                        Background
+                    </Button>
+                )}
+                <Button size="sm" variant="flat" startContent={<EyeOff className="w-4 h-4" />} onPress={hide}>
+                    Hide
+                </Button>
+                <Button size="sm" color="danger" variant="flat" className="ml-auto" onPress={remove}>
+                    Delete {ids.length}
+                </Button>
+            </div>
+            {areas > 0 && (
+                <span className="text-xs opacity-60">
+                    Background (B) adds a new area of everything on the card outside the selected
+                    areas, to fill with a pattern of its own.
+                </span>
+            )}
         </div>
     );
 }
@@ -370,10 +323,6 @@ export function CardArtSidebar({ saveState }: { saveState: SaveState }) {
 
             <Box title="Card">
                 <CardImagePanel />
-            </Box>
-
-            <Box title="Shapes">
-                <ShapeList />
             </Box>
 
             {selected && (

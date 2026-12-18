@@ -51,6 +51,12 @@ interface ShapeBase {
     name: string;
     /** Hidden shapes are not drawn on the canvas and are left out of every export. */
     hidden?: boolean;
+    /**
+     * The group the shape is in, by name: shapes in one group are listed under
+     * it, and selected and hidden together. Text tracing puts each line of
+     * text in a group of its own.
+     */
+    group?: string;
 }
 
 /**
@@ -66,6 +72,8 @@ export interface AreaShape extends ShapeBase {
     fill: AreaFill;
     /** Whether the boundary is drawn as well as the fill. */
     outline: boolean;
+    /** The colour it is shown in on the canvas, as a CSS hex colour. Only for the screen. */
+    colour?: string;
     /**
      * Changes to the card image inside the area, by setting key - see
      * adjust.ts. Unlike the fill these change the printed card, not the pen.

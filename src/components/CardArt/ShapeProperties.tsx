@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { Button, Input, Select, SelectItem, Slider, Switch } from "@heroui/react";
-import { Activity, Moon, RotateCcw, Scissors, Spline, Sun, Trash2 } from "lucide-react";
+import { Activity, Blend, EyeOff, Moon, RotateCcw, Scissors, Spline, Sun, Trash2 } from "lucide-react";
 import { useCardArtStore } from "../../stores/cardArtStore";
 import { PATTERNS, getPattern, paramsWithDefaults, withPattern } from "../../utils/cardArt/patterns";
 import {
@@ -8,6 +8,7 @@ import {
     withAdjustment, withImageAdjust,
 } from "../../utils/cardArt/adjust";
 import { canLoop, curveCount, hasHandles, setAllSmooth, shapeRings } from "../../utils/cardArt/geometry";
+import { AREA_COLOURS, areaColours } from "../../utils/cardArt/shapes";
 import type { AreaShape, Shape } from "../../utils/cardArt/types";
 
 type ShapeChange = (shape: Shape) => Shape;
@@ -187,6 +188,7 @@ function ImageControls({ area, update, previewChange }: { area: AreaShape } & Ch
 function PathControls({ shape, update }: { shape: Shape; update: (change: ShapeChange) => void }) {
     const setTool = useCardArtStore((state) => state.setTool);
     const tool = useCardArtStore((state) => state.tool);
+    const createBackground = useCardArtStore((state) => state.createBackground);
     const { curves, points } = curveCount(shape);
     const bent = shapeRings(shape).some((ring) => ring.some(hasHandles));
 
@@ -260,9 +262,47 @@ function PathControls({ shape, update }: { shape: Shape; update: (change: ShapeC
                         A hole is left alone by the fill and the image changes - trace around the part
                         of the area to keep clear.
                     </span>
+                    <Button
+                        size="sm"
+                        radius="sm"
+                        variant="ghost"
+                        className="self-start"
+                        startContent={<Blend className="w-4 h-4" />}
+                        onPress={createBackground}
+                    >
+                        Create background (B)
+                    </Button>
+                    <span className="text-xs opacity-60">
+                        Adds a new area of everything on the card outside this one, to fill with a
+                        pattern of its own. Shift-click more areas first to go round them all.
+                    </span>
                 </div>
             )}
         </Section>
+    );
+}
+
+/** The colour an area is shown in, to tell it from the areas round it. */
+function ColourPicker({ area, update }: { area: AreaShape; update: (change: ShapeChange) => void }) {
+    const shapes = useCardArtStore((state) => state.shapes);
+    const current = areaColours(shapes).get(area.id);
+    return (
+        <div className="flex items-center gap-2" role="radiogroup" aria-label="Colour">
+            <span className="text-xs opacity-70 mr-1">Colour</span>
+            {AREA_COLOURS.map((colour) => (
+                <button
+                    key={colour}
+                    type="button"
+                    role="radio"
+                    aria-checked={colour === current}
+                    aria-label={colour}
+                    title="Shown in this colour on the card - the pen is the same"
+                    onClick={() => update(forArea((a) => ({ ...a, colour })))}
+                    className={`w-5 h-5 rounded-full cursor-pointer transition ${colour === current ? "ring-2 ring-offset-2 ring-offset-(--bg-surface) ring-white" : "opacity-70 hover:opacity-100"}`}
+                    style={{ backgroundColor: colour }}
+                />
+            ))}
+        </div>
     );
 }
 
@@ -293,6 +333,7 @@ export function ShapeProperties({ shape }: { shape: Shape }) {
 
             {shape.kind === "area" && (
                 <>
+                    <ColourPicker area={shape} update={update} />
                     <PenControls area={shape} update={update} previewChange={previewChange} />
                     <ImageControls area={shape} update={update} previewChange={previewChange} />
                 </>
@@ -300,20 +341,33 @@ export function ShapeProperties({ shape }: { shape: Shape }) {
 
             <PathControls shape={shape} update={update} />
 
-            <Button
-                size="sm"
-                radius="sm"
-                color="danger"
-                variant="light"
-                className="self-start"
-                startContent={<Trash2 className="w-4 h-4" />}
-                onPress={() => {
-                    commit((list) => list.filter((s) => s.id !== shape.id));
-                    select(null);
-                }}
-            >
-                Delete {shape.kind === "area" ? "area" : "line"}
-            </Button>
+            <div className="flex gap-2">
+                <Button
+                    size="sm"
+                    radius="sm"
+                    variant="light"
+                    startContent={<EyeOff className="w-4 h-4" />}
+                    onPress={() => {
+                        update((s) => ({ ...s, hidden: true }));
+                        select(null);
+                    }}
+                >
+                    Hide
+                </Button>
+                <Button
+                    size="sm"
+                    radius="sm"
+                    color="danger"
+                    variant="light"
+                    startContent={<Trash2 className="w-4 h-4" />}
+                    onPress={() => {
+                        commit((list) => list.filter((s) => s.id !== shape.id));
+                        select(null);
+                    }}
+                >
+                    Delete {shape.kind === "area" ? "area" : "line"}
+                </Button>
+            </div>
         </div>
     );
 }

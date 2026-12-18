@@ -1,4 +1,6 @@
+import { CARD_RING, sameRing } from "./card";
 import { defaultFill } from "./patterns";
+import { anyOverlap, unionRings } from "./regions";
 import type { AreaShape, LineShape, Shape, Vertex } from "./types";
 
 /** The next free "Area 3"-style name, so names stay unique as shapes come and go. */
@@ -12,6 +14,89 @@ export function nextShapeName(prefix: string, shapes: Shape[]): string {
     return `${prefix} ${highest + 1}`;
 }
 
+/** The next free "Text 3"-style group name, after any group or shape already named that way. */
+export function nextGroupName(prefix: string, shapes: Shape[]): string {
+    const numbered = new RegExp(`^${prefix} (\\d+)$`);
+    let highest = 0;
+    for (const shape of shapes) {
+        for (const name of [shape.group, shape.name]) {
+            const match = name ? numbered.exec(name) : null;
+            if (match) highest = Math.max(highest, Number(match[1]));
+        }
+    }
+    return `${prefix} ${highest + 1}`;
+}
+
+/**
+ * Colours areas are shown in on the canvas, so each can be told from the
+ * next - the tower from the background round it. Only for the screen: the
+ * pen draws them all the same. None are near the lines' pink or the yellow of
+ * a shape being drawn.
+ */
+export const AREA_COLOURS = ["#22d3ee", "#fb923c", "#a3e635", "#a78bfa", "#f87171", "#34d399", "#60a5fa"] as const;
+
+/** The colour for a new area: the first not yet used, or the least used once all are. */
+export function nextAreaColour(shapes: Shape[]): string {
+    const counts = new Map<string, number>(AREA_COLOURS.map((colour) => [colour, 0]));
+    for (const [, colour] of areaColours(shapes)) {
+        if (counts.has(colour)) counts.set(colour, counts.get(colour)! + 1);
+    }
+    let best: string = AREA_COLOURS[0];
+    for (const colour of AREA_COLOURS) if (counts.get(colour)! < counts.get(best)!) best = colour;
+    return best;
+}
+
+/**
+ * Each area's colour, by id: its own, or - for areas from before they had
+ * one - taken in turn from those not otherwise in use.
+ */
+export function areaColours(shapes: Shape[]): Map<string, string> {
+    const colours = new Map<string, string>();
+    const areas = shapes.filter((shape): shape is AreaShape => shape.kind === "area");
+    const taken = new Set(areas.map((area) => area.colour).filter((colour) => colour !== undefined));
+    const spare = AREA_COLOURS.filter((colour) => !taken.has(colour));
+    const pool = spare.length > 0 ? spare : [...AREA_COLOURS];
+    let next = 0;
+    for (const area of areas) colours.set(area.id, area.colour ?? pool[next++ % pool.length]);
+    return colours;
+}
+
+/**
+ * A new area covering everything on the card that `areas` do not - the
+ * background round them, to fill with a pattern of its own.
+ *
+ * It is the card's outline with the areas inside it, filled even-odd, so
+ * their insides are left out and any holes in them are back in. Where none
+ * overlap, their rings are copied as they are, curves and all; making a
+ * background of that background again gives back the areas' own rings, the
+ * card's outline cancelling out. Where some overlap, what they cover between
+ * them is worked out first, so the overlaps are left out too.
+ *
+ * It is a copy: editing the areas afterwards does not change it. Its outline
+ * is not drawn - the card's edge needs no pen, and the areas draw their own.
+ */
+export function backgroundFor(areas: AreaShape[], shapes: Shape[]): AreaShape {
+    const card = [...CARD_RING];
+    let rings: Vertex[][];
+    if (areas.length > 1 && anyOverlap(areas)) {
+        rings = [card, ...unionRings(areas)];
+    } else {
+        const all = areas.flatMap((area) => area.rings);
+        const withoutCard = all.filter((ring) => !sameRing(ring, card));
+        // An odd number of card outlines among them leaves the card out once more.
+        rings = (all.length - withoutCard.length) % 2 === 0 ? [card, ...withoutCard] : withoutCard;
+    }
+    return {
+        id: crypto.randomUUID(),
+        kind: "area",
+        name: nextShapeName("Background", shapes),
+        rings,
+        fill: defaultFill(),
+        outline: false,
+        colour: nextAreaColour(shapes),
+    };
+}
+
 export function createArea(ring: Vertex[], shapes: Shape[]): AreaShape {
     return {
         id: crypto.randomUUID(),
@@ -20,6 +105,7 @@ export function createArea(ring: Vertex[], shapes: Shape[]): AreaShape {
         rings: [ring],
         fill: defaultFill(),
         outline: true,
+        colour: nextAreaColour(shapes),
     };
 }
 

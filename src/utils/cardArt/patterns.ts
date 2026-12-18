@@ -1,4 +1,5 @@
 import type { AreaFill, AreaShape, Point } from "./types";
+import { clipToConvex } from "./card";
 import { shapePaths } from "./geometry";
 
 /**
@@ -210,9 +211,12 @@ export function withPattern(fill: AreaFill, type: string): AreaFill {
     return { type, params: { ...fill.params, ...paramsWithDefaults(pattern, fill.params) } };
 }
 
-/** The pen paths that fill an area. Unknown patterns fill nothing. */
+/**
+ * The pen paths that fill an area - on the card only: past its edge the pen
+ * would be drawing on the mat. Unknown patterns fill nothing.
+ */
 export function areaFillPaths(area: AreaShape): Point[][] {
     const pattern = getPattern(area.fill.type);
     if (!pattern) return [];
-    return pattern.generate(shapePaths(area), paramsWithDefaults(pattern, area.fill.params));
+    return clipToConvex(pattern.generate(shapePaths(area), paramsWithDefaults(pattern, area.fill.params)));
 }

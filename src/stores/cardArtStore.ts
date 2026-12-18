@@ -1,7 +1,8 @@
 import { create } from "zustand";
 import { CARD_DIMENSIONS, type ImageSource } from "../types/card";
 import type { ProjectImageRef } from "../utils/project/format";
-import type { Shape } from "../utils/cardArt/types";
+import { backgroundFor } from "../utils/cardArt/shapes";
+import type { AreaShape, Shape } from "../utils/cardArt/types";
 
 /**
  * The card art being edited.
@@ -64,6 +65,13 @@ interface CardArtState extends CardArtDocument {
     preview: (update: (shapes: Shape[]) => Shape[]) => void;
     /** Ends a continuous edit, recording it as one undo step if it changed anything. */
     endPreview: () => void;
+    /**
+     * Adds a new area of everything on the card outside the selected areas -
+     * the background round them, to fill with a pattern of its own - drawn
+     * under them, and selects it. Lines in the selection have no inside to
+     * leave out.
+     */
+    createBackground: () => void;
     undo: () => void;
     redo: () => void;
 }
@@ -129,6 +137,19 @@ export const useCardArtStore = create<CardArtState>((set, get) => ({
         return selection([...chosen]);
     }),
     setTool: (tool) => set({ tool }),
+
+    createBackground: () => {
+        const { shapes, selectedIds } = get();
+        const chosen = new Set(selectedIds);
+        const areas = shapes.filter((shape): shape is AreaShape => shape.kind === "area" && chosen.has(shape.id));
+        if (areas.length === 0) return;
+        const background = backgroundFor(areas, shapes);
+        get().commit((list) => {
+            const at = Math.max(0, list.findIndex((shape) => chosen.has(shape.id)));
+            return [...list.slice(0, at), background, ...list.slice(at)];
+        });
+        get().select(background.id);
+    },
 
     commit: (update) => {
         get().endPreview();

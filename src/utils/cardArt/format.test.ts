@@ -148,6 +148,16 @@ describe("parseCardArt", () => {
         expect(ring[0].handleIn).toBeUndefined();
     });
 
+    it("keeps a shape's group, and rejects one that is not a name", () => {
+        const file = parseCardArt(edited((f) => {
+            Object.assign((f.shapes as Shape[])[1], { group: "Text 1" });
+        }));
+        expect(file.shapes[1].group).toBe("Text 1");
+        expect(() => parseCardArt(edited((f) => {
+            Object.assign((f.shapes as Shape[])[1], { group: 3 });
+        }))).toThrow(/damaged/);
+    });
+
     it("rejects a handle that is not a point", () => {
         expect(() => parseCardArt(edited((f) => {
             ((f.shapes as Shape[])[1] as { points: unknown }).points = [{ x: 1, y: 1, handleOut: { x: "far" } }, { x: 2, y: 2 }];

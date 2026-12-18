@@ -93,8 +93,9 @@ describe("tracedLines", () => {
         const existing = [{ id: "a", kind: "line", name: "Text 4", points: [], closed: false }] as Shape[];
         const lines = tracedLines(traced, BLEED, existing);
 
-        // The one-point stroke is not a line.
-        expect(lines.map((line) => line.name)).toEqual(["Text 5", "Text 6", "Text 7"]);
+        // Each line of text is a group, numbered on; the one-point stroke is not a line.
+        expect(lines.map((line) => line.group)).toEqual(["Text 5", "Text 5", "Text 6"]);
+        expect(lines.map((line) => line.name)).toEqual(["Stroke 1", "Stroke 2", "Stroke 1"]);
         expect(lines[0]).toMatchObject({ kind: "line", closed: false, points: [{ x: 0, y: 0 }, { x: 10, y: 0 }] });
         expect(lines[0].points[0]).toEqual({ x: 0, y: 0 });
         // Handles come over as offsets from their anchors, in mm on the card.

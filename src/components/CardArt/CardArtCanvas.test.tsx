@@ -323,6 +323,54 @@ describe("CardArtCanvas", () => {
         expect(point()).toEqual(bend.points[1]);
     });
 
+    it("adds the background round the selected area with B, selected by clicking it like any area", () => {
+        const { svg, at, click } = setup();
+        useTool("area");
+        click(20, 20);
+        click(40, 20);
+        click(40, 60);
+        click(20, 60);
+        fireEvent.keyDown(svg, { key: "Enter" });
+        useTool("select");
+        const towerId = store().shapes[0].id;
+
+        fireEvent.keyDown(svg, { key: "b" });
+        expect(store().shapes.map((shape) => shape.name)).toEqual(["Background 1", "Area 1"]);
+        const background = store().shapes[0];
+        expect(store().selectedIds).toEqual([background.id]);
+        expect(background.kind === "area" && background.rings).toHaveLength(2);
+
+        // Clicking it anywhere picks it, and the tower inside it is still its own.
+        act(() => store().select(null));
+        const pick = (id: string, x: number, y: number) => {
+            fireEvent.pointerDown(svg.querySelector(`path[data-shape="${id}"]`)!, { ...at(x, y), button: 0, pointerId: 1 });
+            fireEvent.pointerUp(svg, { ...at(x, y), button: 0, pointerId: 1 });
+        };
+        pick(background.id, 5, 80);
+        expect(store().selectedIds).toEqual([background.id]);
+        pick(towerId, 30, 40);
+        expect(store().selectedIds).toEqual([towerId]);
+    });
+
+    it("shows each area in its own colour, and brings hidden shapes back", () => {
+        const { svg, click } = setup();
+        useTool("area");
+        for (const [x, y] of [[10, 10], [20, 10], [20, 20]]) click(x, y);
+        fireEvent.keyDown(svg, { key: "Enter" });
+        afterFinishing();
+        for (const [x, y] of [[30, 30], [40, 30], [40, 40]]) click(x, y);
+        fireEvent.keyDown(svg, { key: "Enter" });
+        const [first, second] = store().shapes;
+        const colourOf = (id: string) => svg.querySelector(`path[data-shape="${id}"]`)!.getAttribute("fill");
+        expect(colourOf(first.id)).not.toBe(colourOf(second.id));
+
+        act(() => store().commit((list) => list.map((shape) => ({ ...shape, hidden: true }))));
+        expect(svg.querySelector(`path[data-shape="${first.id}"]`)).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "Show 2 hidden shapes" }));
+        expect(store().shapes.every((shape) => !("hidden" in shape))).toBe(true);
+        expect(screen.queryByRole("button", { name: /hidden/ })).toBeNull();
+    });
+
     it("cuts a hole with the toolbar's Hole tool, which needs an area selected", () => {
         const { svg, click } = setup();
         const hole = () => screen.getByRole("button", { name: "Hole" });
@@ -558,7 +606,9 @@ describe("CardArtCanvas", () => {
                 penWidth: useTextReviewStore.getState().penWidth * 10,
                 deviation: useTextReviewStore.getState().deviation * 10,
             });
-            expect(store().shapes.map((shape) => shape.name)).toEqual(["Text 1", "Text 2", "Text 3"]);
+            expect(store().shapes.map((shape) => [shape.group, shape.name])).toEqual([
+                ["Text 1", "Stroke 1"], ["Text 1", "Stroke 2"], ["Text 2", "Stroke 1"],
+            ]);
             expect(store().shapes[0]).toMatchObject({ kind: "line", points: [{ x: 8, y: 38 }, { x: 13, y: 38 }] });
             expect(store().tool).toBe("select");
             expect(wordBoxes(svg)).toHaveLength(0);

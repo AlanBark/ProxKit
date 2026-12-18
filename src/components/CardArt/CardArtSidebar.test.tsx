@@ -39,9 +39,9 @@ describe("CardArtSidebar", () => {
     });
     afterEach(cleanup);
 
-    it("lists the shapes and shows the selected one's settings", () => {
+    it("shows the selected shape's settings", () => {
         renderSidebar();
-        expect(screen.getAllByText("Frame").length).toBeGreaterThan(0);
+        expect(screen.getByDisplayValue("Frame")).toBeTruthy();
         expect(screen.getByText("Line spacing")).toBeTruthy();
         expect(screen.getByText("Lighter")).toBeTruthy();
         expect(screen.getByText("Lighten / darken")).toBeTruthy();
@@ -77,10 +77,19 @@ describe("CardArtSidebar", () => {
         expect(screen.getByText("Save Image").closest("button")!.hasAttribute("disabled")).toBe(true);
     });
 
-    it("hides a shape from the list", () => {
+    it("hides the selected shape", () => {
         renderSidebar();
-        fireEvent.click(screen.getByLabelText("Hide Frame"));
+        fireEvent.click(screen.getByText("Hide"));
         expect(store().shapes[0].hidden).toBe(true);
+        expect(store().selectedIds).toEqual([]);
+    });
+
+    it("shows an area in the colour picked for it", () => {
+        renderSidebar();
+        const swatches = screen.getAllByRole("radio");
+        expect(swatches.filter((swatch) => swatch.getAttribute("aria-checked") === "true")).toHaveLength(1);
+        fireEvent.click(swatches[3]);
+        expect(store().shapes[0]).toMatchObject({ colour: swatches[3].getAttribute("aria-label") });
     });
 
     it("shows how many shapes are selected and deletes them together", () => {
@@ -97,13 +106,27 @@ describe("CardArtSidebar", () => {
         expect(store().selectedIds).toEqual([]);
     });
 
-    it("adds to the selection with Shift-click in the list", () => {
-        const second: AreaShape = { ...frame, id: "inner", name: "Inner" };
-        act(() => store().commit((list) => [...list, second]));
+    it("makes the background round the selected areas, and hides them together", () => {
+        const inner: AreaShape = {
+            ...frame,
+            id: "inner",
+            name: "Inner",
+            rings: [[{ x: 20, y: 20 }, { x: 30, y: 20 }, { x: 30, y: 30 }, { x: 20, y: 30 }]],
+        };
+        const tower: AreaShape = { ...inner, id: "tower", name: "Tower", rings: [[{ x: 40, y: 40 }, { x: 50, y: 40 }, { x: 50, y: 50 }]] };
+        act(() => {
+            store().commit(() => [inner, tower]);
+            store().selectShapes(["inner", "tower"]);
+        });
         renderSidebar();
-        fireEvent.click(screen.getByText("Inner"), { shiftKey: true });
-        expect(store().selectedIds).toEqual(["frame", "inner"]);
-        fireEvent.click(screen.getByText("Inner"));
-        expect(store().selectedIds).toEqual(["inner"]);
+        fireEvent.click(screen.getByText("Background"));
+        const background = store().shapes[0];
+        expect(background).toMatchObject({ kind: "area", name: "Background 1" });
+        expect(background.kind === "area" && background.rings).toHaveLength(3);
+        expect(store().selectedIds).toEqual([background.id]);
+
+        act(() => store().selectShapes(["inner", "tower"]));
+        fireEvent.click(screen.getByText("Hide"));
+        expect(store().shapes.filter((shape) => shape.hidden).map((shape) => shape.id)).toEqual(["inner", "tower"]);
     });
 });

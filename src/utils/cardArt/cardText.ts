@@ -4,6 +4,7 @@ import type { FoundText } from "../../types/generated/FoundText";
 import type { ImagePoint } from "../../types/generated/ImagePoint";
 import type { TracedText } from "../../types/generated/TracedText";
 import { canLoop, makeVertex, roundPoint } from "./geometry";
+import { nextGroupName } from "./shapes";
 import type { LineShape, Point, Shape, Vertex } from "./types";
 
 /**
@@ -94,24 +95,16 @@ export function wordsInRect(words: TextWord[], size: ImageSize, bleed: number, a
         .map((word) => word.id);
 }
 
-/** The number after the last "Text N" in use, so traced lines carry on from it. */
-function nextTextNumber(shapes: Shape[]): number {
-    let highest = 0;
-    for (const shape of shapes) {
-        const match = /^Text (\d+)$/.exec(shape.name);
-        if (match) highest = Math.max(highest, Number(match[1]));
-    }
-    return highest + 1;
-}
-
 /**
- * The traced strokes as lines on the card, in reading order: "Text 1",
- * "Text 2" and on, after any already in `shapes`.
+ * The traced strokes as lines on the card, in reading order, each line of
+ * text in a group of its own - "Text 1", "Text 2" and on, after any already
+ * in `shapes` - its strokes "Stroke 1", "Stroke 2" and on.
  */
 export function tracedLines(traced: TracedText, bleed: number, shapes: Shape[]): LineShape[] {
-    let number = nextTextNumber(shapes);
     const lines: LineShape[] = [];
     for (const strokes of traced.words) {
+        const group = nextGroupName("Text", [...shapes, ...lines]);
+        let number = 1;
         for (const stroke of strokes) {
             const points: Vertex[] = stroke.points.map((point) => {
                 const at = roundPoint(imageToCard(point, traced, bleed));
@@ -126,7 +119,8 @@ export function tracedLines(traced: TracedText, bleed: number, shapes: Shape[]):
             lines.push({
                 id: crypto.randomUUID(),
                 kind: "line",
-                name: `Text ${number++}`,
+                name: `Stroke ${number++}`,
+                group,
                 points,
                 closed: stroke.closed && canLoop(points),
             });
