@@ -1,7 +1,7 @@
 import { CARD_DIMENSIONS } from "../../types/card";
 import { CARD_POLYGON } from "./card";
 import { pointInRings } from "./geometry";
-import { clipToRegion, insetRegion, regionOf } from "./regions";
+import { clipToRegion, insetRegion, regionOf, withoutCardEdge } from "./regions";
 import type { Point } from "./types";
 
 /**
@@ -17,6 +17,11 @@ import type { Point } from "./types";
  * Patterns with chance in them are driven by a seeded generator, so a sheet
  * draws the same every time.
  */
+
+/** Teeth on a large gear, unless set. */
+export const GEAR_TEETH = 12;
+/** How far a gear tooth's sides lean in, unless set: blunt rather than pointed. */
+export const GEAR_FLANK_DEGREES = 10;
 
 /** Guard against a setting that would draw an unbounded number of things. */
 const MAX_ITEMS = 200000;
@@ -201,18 +206,26 @@ export function honeycomb(rings: Point[][], size: number, angleDegrees: number):
 /**
  * One gear's outline: `teeth` teeth round a pitch circle of `pitchRadius`,
  * the first pointing along `phase`. Shaped as a gear rack's are - straight
- * flanks at a 20° pressure angle, measured along the circle rather than by
- * angle - with a little play, so a large and a small gear interlock without
- * their outlines crossing.
+ * flanks leaning in at `flankDegrees` (the pressure angle: 0° makes square
+ * teeth, more makes them taper to a point), measured along the circle rather
+ * than by angle - each tooth `play` modules thinner than it would be to fill
+ * its gap, so that meshing gears' outlines do not touch.
  */
-function gearOutline(centre: Point, pitchRadius: number, teeth: number, phase: number): Point[] {
+function gearOutline(
+    centre: Point,
+    pitchRadius: number,
+    teeth: number,
+    phase: number,
+    flankDegrees: number,
+    play: number,
+): Point[] {
     const module = (2 * pitchRadius) / teeth;
     const addendum = 0.9 * module;
     const dedendum = 1.15 * module;
     const pitch = (2 * Math.PI) / teeth;
-    const flank = Math.tan((20 * Math.PI) / 180);
-    // Half a tooth's thickness at the pitch circle, less half the play.
-    const thickness = (Math.PI * module) / 4 - 0.15 * module;
+    const flank = Math.tan((flankDegrees * Math.PI) / 180);
+    // Half a tooth's thickness at the pitch circle.
+    const thickness = (Math.PI * module) / 4 - (play * module) / 2;
     /** Half a tooth's width, as an angle, `h` out from the pitch circle. */
     const halfAngle = (h: number) =>
         Math.min(0.49 * pitch, Math.max(0.02 * pitch, (thickness - h * flank) / (pitchRadius + h)));
@@ -236,37 +249,120 @@ function gearOutline(centre: Point, pitchRadius: number, teeth: number, phase: n
     return close(points);
 }
 
-/** Teeth on the large and small gears: both multiples of four, so every gear meshes with all four neighbours. */
-const BIG_TEETH = 16;
-const SMALL_TEETH = 12;
+/** Whether two polylines cross or touch. */
+function polylinesCross(a: Point[], b: Point[]): boolean {
+    for (let i = 0; i + 1 < a.length; i++) {
+        const p = a[i];
+        const rx = a[i + 1].x - p.x;
+        const ry = a[i + 1].y - p.y;
+        for (let j = 0; j + 1 < b.length; j++) {
+            const q = b[j];
+            const sx = b[j + 1].x - q.x;
+            const sy = b[j + 1].y - q.y;
+            const den = rx * sy - ry * sx;
+            if (Math.abs(den) < 1e-12) continue;
+            const t = ((q.x - p.x) * sy - (q.y - p.y) * sx) / den;
+            const u = ((q.x - p.x) * ry - (q.y - p.y) * rx) / den;
+            if (t >= 0 && t <= 1 && u >= 0 && u <= 1) return true;
+        }
+    }
+    return false;
+}
+
+/** How close two polylines that do not cross come, measured from each one's points to the other. */
+function closestApproach(a: Point[], b: Point[]): number {
+    let best = Infinity;
+    for (const [from, to] of [[a, b], [b, a]]) {
+        for (const p of from) {
+            for (let j = 0; j + 1 < to.length; j++) {
+                const q = to[j];
+                const dx = to[j + 1].x - q.x;
+                const dy = to[j + 1].y - q.y;
+                const t = Math.max(0, Math.min(1, ((p.x - q.x) * dx + (p.y - q.y) * dy) / (dx * dx + dy * dy || 1)));
+                best = Math.min(best, Math.hypot(p.x - q.x - t * dx, p.y - q.y - t * dy));
+            }
+        }
+    }
+    return best;
+}
+
+/** The gap left between meshing gears' outlines, in modules: clear at pen width at the sizes on offer. */
+const MESH_CLEARANCE = 0.12;
+const plays = new Map<string, number>();
+
+/**
+ * The least play, in modules, that keeps a large gear and a small one
+ * meshing with it `MESH_CLEARANCE` apart - so teeth are as full as they can
+ * be. Gears with few teeth need more: their gaps narrow towards the middle
+ * faster than a straight rack's would. Found by bisection on one meshing
+ * pair, which stands for them all, since each meshes with its four
+ * neighbours alike.
+ */
+function meshPlay(largeTeeth: number, smallTeeth: number, flankDegrees: number): number {
+    const key = `${largeTeeth}:${smallTeeth}:${flankDegrees}`;
+    const kept = plays.get(key);
+    if (kept !== undefined) return kept;
+    const large = largeTeeth / 2;
+    const small = smallTeeth / 2;
+    const clear = (play: number) => {
+        const a = gearOutline({ x: 0, y: 0 }, large, largeTeeth, 0, flankDegrees, play);
+        const b = gearOutline({ x: large + small, y: 0 }, small, smallTeeth, Math.PI / smallTeeth, flankDegrees, play);
+        return !polylinesCross(a, b) && closestApproach(a, b) >= MESH_CLEARANCE;
+    };
+    let low = 0.2;
+    let high = 1.2;
+    if (!clear(low)) {
+        for (let i = 0; i < 12; i++) {
+            const middle = (low + high) / 2;
+            if (clear(middle)) high = middle;
+            else low = middle;
+        }
+        low = high;
+    }
+    plays.set(key, low);
+    return low;
+}
+
+/**
+ * Teeth on the large gears and the small ones. Both are multiples of four,
+ * so every gear meshes with all four neighbours - a tooth of the large gear
+ * pointing at each, a gap of the small one - and the small ones have about
+ * three quarters as many.
+ */
+function teethCounts(teeth: number): [number, number] {
+    const large = Math.max(12, Math.round(teeth / 4) * 4);
+    return [large, Math.max(8, Math.round((0.75 * large) / 4) * 4)];
+}
 
 /**
  * Gears of two sizes in a checkerboard across the card, each meshing with
- * the four round it: the large ones `size` across their teeth, the small ones
- * three quarters of that. A large gear has a tooth pointing at each
+ * the four round it: the large ones `size` across their teeth with `teeth`
+ * of them, the small ones smaller. A large gear has a tooth pointing at each
  * neighbour, a small one a gap - turned half a tooth - so they interlock.
  * Each has a hub drawn in it.
  */
-function gearSheet(size: number, angleDegrees: number): Point[][] {
-    return sheet(`gears:${size}:${angleDegrees}`, () => {
+function gearSheet(size: number, teeth: number, flankDegrees: number, angleDegrees: number): Point[][] {
+    const [largeTeeth, smallTeeth] = teethCounts(teeth);
+    return sheet(`gears:${size}:${largeTeeth}:${flankDegrees}:${angleDegrees}`, () => {
         const f = frame(angleDegrees);
         const b = cardBounds(f);
-        const module = size / (BIG_TEETH + 1.8);
-        const big = (module * BIG_TEETH) / 2;
-        const small = (module * SMALL_TEETH) / 2;
+        const module = size / (largeTeeth + 1.8);
+        const big = (module * largeTeeth) / 2;
+        const small = (module * smallTeeth) / 2;
         const gap = big + small;
         const first = { x: Math.floor(b.minX / gap) - 1, y: Math.floor(b.minY / gap) - 1 };
         const last = { x: Math.ceil(b.maxX / gap) + 1, y: Math.ceil(b.maxY / gap) + 1 };
         if ((last.x - first.x) * (last.y - first.y) > MAX_ITEMS / 100) return [];
 
+        const play = meshPlay(largeTeeth, smallTeeth, flankDegrees);
         const paths: Point[][] = [];
         for (let i = first.x; i <= last.x; i++) {
             for (let j = first.y; j <= last.y; j++) {
                 const centre = { x: i * gap, y: j * gap };
                 const large = (i + j) % 2 === 0;
                 const outline = large
-                    ? gearOutline(centre, big, BIG_TEETH, 0)
-                    : gearOutline(centre, small, SMALL_TEETH, Math.PI / SMALL_TEETH);
+                    ? gearOutline(centre, big, largeTeeth, 0, flankDegrees, play)
+                    : gearOutline(centre, small, smallTeeth, Math.PI / smallTeeth, flankDegrees, play);
                 paths.push(outline, circle(centre, 0.3 * (large ? big : small), 20));
             }
         }
@@ -274,24 +370,37 @@ function gearSheet(size: number, angleDegrees: number): Point[][] {
     });
 }
 
-export function gears(rings: Point[][], size: number, angleDegrees: number): Point[][] {
+export function gears(
+    rings: Point[][],
+    size: number,
+    angleDegrees: number,
+    teeth = GEAR_TEETH,
+    flankDegrees = GEAR_FLANK_DEGREES,
+): Point[][] {
     if (!(size > 0)) return [];
-    return clipToRegion(gearSheet(size, angleDegrees), regionOf(rings));
+    return clipToRegion(gearSheet(size, teeth, flankDegrees, angleDegrees), regionOf(rings));
 }
 
 /**
- * Lines following the area's edge inwards, `spacing` apart, until they meet
- * in the middle - the edge echoed, holes and all. Corners round off as the
- * lines move in, as an offset rounds them.
+ * Lines following the area's edges, `spacing` apart, rippling out from them
+ * across the area until they meet - from its own edges, its holes and the
+ * areas on top of it, but not the card's edge, which they run into and stop
+ * at. An area whose only edge is the card's echoes that instead, inwards.
+ * Corners round off as the lines move away, as an offset rounds them.
  */
 export function echoes(rings: Point[][], spacing: number): Point[][] {
     if (!(spacing > 0)) return [];
     const region = regionOf(rings);
+    if (region.length === 0) return [];
+    const opened = withoutCardEdge(region);
+    const from = opened.length > 0 ? opened : region;
     const paths: Point[][] = [];
     for (let k = 1; paths.length < MAX_ITEMS; k++) {
-        const inset = insetRegion(region, k * spacing);
-        if (inset.length === 0) break;
-        for (const ring of inset) paths.push(close(ring));
+        const ring = insetRegion(from, k * spacing).map(close);
+        // Beyond the card, the opened-out region's echoes are nothing to draw.
+        const inside = from === region ? ring : clipToRegion(ring, region);
+        if (inside.length === 0) break;
+        paths.push(...inside);
     }
     return paths;
 }

@@ -1,5 +1,5 @@
 import type { AreaFill, AreaShape, Point, Shape } from "./types";
-import { circuit, echoes, gears, honeycomb, swirls } from "./fills";
+import { GEAR_FLANK_DEGREES, GEAR_TEETH, circuit, echoes, gears, honeycomb, swirls } from "./fills";
 import { shapePaths } from "./geometry";
 import { regionRings, visibleRegion } from "./regions";
 
@@ -110,6 +110,30 @@ const GEAR_SIZE: PatternParam = {
     max: 30,
     step: 0.5,
     defaultValue: 8,
+};
+
+/** Fewer teeth, each bigger; the small gears have about three quarters as many. */
+const GEAR_TEETH_PARAM: PatternParam = {
+    key: "teeth",
+    label: "Teeth",
+    unit: "",
+    // Multiples of four, so each gear meshes with all four round it; fewer
+    // than 12, and the small gears would be as large as the large ones.
+    min: 12,
+    max: 32,
+    step: 4,
+    defaultValue: GEAR_TEETH,
+};
+
+/** How far the teeth's sides lean in: square at 0°, pointed by 30°. */
+const TOOTH_ANGLE: PatternParam = {
+    key: "toothAngle",
+    label: "Tooth angle",
+    unit: "°",
+    min: 0,
+    max: 30,
+    step: 1,
+    defaultValue: GEAR_FLANK_DEGREES,
 };
 
 const SWIRL_SIZE: PatternParam = {
@@ -281,8 +305,8 @@ export const PATTERNS: readonly PatternDefinition[] = [
         id: "gears",
         label: "Gears",
         description: "Alternating interlocked gears of 2 sizes",
-        params: [GEAR_SIZE, ROTATION],
-        generate: (rings, p) => gears(rings, p.gearSize, p.rotation),
+        params: [GEAR_SIZE, GEAR_TEETH_PARAM, TOOTH_ANGLE, ROTATION],
+        generate: (rings, p) => gears(rings, p.gearSize, p.rotation, p.teeth, p.toothAngle),
     },
     {
         id: "swirls",

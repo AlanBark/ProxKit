@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { circuit, echoes, gears, honeycomb, swirls } from "./fills";
-import { pointInRings } from "./geometry";
+import { curvePath, pointInRings } from "./geometry";
+import { CARD_RING } from "./card";
 import { PATTERNS, areaFillPaths, defaultFill, tiling } from "./patterns";
 import { clipToRegion, regionOf } from "./regions";
 import type { Point } from "./types";
@@ -126,6 +127,40 @@ describe("gears", () => {
     });
 });
 
+describe("gear teeth", () => {
+    const patch: Point[] = [{ x: 10, y: 10 }, { x: 40, y: 10 }, { x: 40, y: 40 }, { x: 10, y: 40 }];
+    const loops = (teeth: number, flank: number) =>
+        gears([patch], 8, 0, teeth, flank).filter((path) => closedLoop(path) && path.length > 30);
+
+    it("are as many as asked for on the large gears, about three quarters as many on the small", () => {
+        // Five points to a tooth, and the first again to close.
+        expect(new Set(loops(12, 10).map((path) => (path.length - 1) / 5))).toEqual(new Set([12, 8]));
+        expect(new Set(loops(20, 10).map((path) => (path.length - 1) / 5))).toEqual(new Set([20, 16]));
+    });
+
+    it("mesh without the gears' outlines crossing, however many and however angled", () => {
+        for (const teeth of [12, 20, 32]) {
+            for (const flank of [0, 15, 30]) {
+                const outlines = loops(teeth, flank);
+                expect(outlines.length).toBeGreaterThan(4);
+                for (let i = 0; i < outlines.length; i++) {
+                    for (let j = i + 1; j < outlines.length; j++) expect(properCrossing(outlines[i], outlines[j])).toBe(false);
+                }
+            }
+        }
+    });
+
+    it("taper from square at 0° to narrow tips as the angle grows", () => {
+        /** The width across a large gear's tooth tip: its third and fourth points. */
+        const tip = (flank: number) => {
+            const [outline] = loops(12, flank).filter((path) => path.length === 61);
+            return Math.hypot(outline[3].x - outline[2].x, outline[3].y - outline[2].y);
+        };
+        expect(tip(0)).toBeGreaterThan(tip(15));
+        expect(tip(15)).toBeGreaterThan(tip(30));
+    });
+});
+
 describe("echoes", () => {
     it("follows the edge inwards a spacing at a time until it closes up", () => {
         const square: Point[] = [{ x: 10, y: 10 }, { x: 20, y: 10 }, { x: 20, y: 20 }, { x: 10, y: 20 }];
@@ -139,11 +174,37 @@ describe("echoes", () => {
     });
 
     it("rings a hole as well as following the outside", () => {
-        const rings = echoes(region, 1);
+        // Clear of the card's edge all round.
+        const inner = frame.map((p) => ({ x: p.x === 0 ? 2 : p.x, y: p.y === 0 ? 2 : p.y }));
+        const rings = echoes([inner, hole], 1);
         // The first echo is one round the outside and one round the hole.
         const near = (ring: Point[], target: Point[]) => ring.every((p) => Math.abs(toEdge(p, [target]) - 1) < 0.01);
-        expect(rings.some((ring) => near(ring, frame))).toBe(true);
+        expect(rings.some((ring) => near(ring, inner))).toBe(true);
         expect(rings.some((ring) => near(ring, hole))).toBe(true);
+    });
+
+    it("ripples out from the area's own edges, not the card's, running into the card's edge", () => {
+        const card = curvePath([...CARD_RING], true);
+        const tower: Point[] = [{ x: 25, y: 30 }, { x: 38, y: 30 }, { x: 38, y: 60 }, { x: 25, y: 60 }];
+        const paths = echoes([card, tower], 2);
+        expect(paths.length).toBeGreaterThan(10);
+        // Every echo is a whole number of spacings from the tower - none
+        // follows the card's edge - and they reach it.
+        let reachCard = false;
+        for (const path of paths) {
+            for (const p of path) {
+                const steps = toEdge(p, [tower]) / 2;
+                expect(Math.abs(steps - Math.round(steps))).toBeLessThan(0.01);
+                if (toEdge(p, [card]) < 0.01) reachCard = true;
+            }
+        }
+        expect(reachCard).toBe(true);
+    });
+
+    it("echoes the card's edge when that is the area's only edge", () => {
+        const card = curvePath([...CARD_RING], true);
+        const [first] = echoes([card], 1);
+        expect(first.every((p) => Math.abs(toEdge(p, [card]) - 1) < 0.01)).toBe(true);
     });
 });
 

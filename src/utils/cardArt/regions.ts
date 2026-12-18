@@ -104,12 +104,47 @@ export function insetRings(rings: Point[][], by: number): Point[][] {
 
 /** `insetRings` for a region already worked out by `regionOf`. */
 export function insetRegion(region: Paths64, by: number): Point[][] {
+    return inset(region, by * SCALE).map(fromClipper);
+}
+
+/** The region shrunk by `by` Clipper2 units, as a region. */
+function inset(region: Paths64, by: number): Paths64 {
     if (region.length === 0) return [];
     const offset = new ClipperOffset(2, ARC_TOLERANCE);
     offset.addPaths(region, JoinType.Round, EndType.Polygon);
     const solution: Paths64 = [];
-    offset.execute(-by * SCALE, solution);
-    return solution.map(fromClipper);
+    offset.execute(-by, solution);
+    return solution;
+}
+
+/** Further past the card than anything is measured from - its diagonal is about 110 mm. */
+const AROUND_MM = 250;
+
+/**
+ * Everything round the card, out to `AROUND_MM`. It reaches two microns onto
+ * the card, so a region along the card's edge meets it without a seam.
+ */
+const AROUND_CARD: Paths64 = (() => {
+    const far = toClipper([
+        { x: -AROUND_MM, y: -AROUND_MM },
+        { x: AROUND_MM, y: -AROUND_MM },
+        { x: AROUND_MM, y: AROUND_MM },
+        { x: -AROUND_MM, y: AROUND_MM },
+    ]);
+    return Clipper.difference([far], inset(CARD_REGION, 2), FillRule.NonZero);
+})();
+
+/**
+ * The region with the card's edge taken away from round it, as if the
+ * region carried on past the card - so that measuring in from its edges
+ * measures from the area's own edges, and the edges of areas on top, but not
+ * from the card's. Nothing, where the region's edge is all the card's.
+ */
+export function withoutCardEdge(region: Paths64): Paths64 {
+    if (region.length === 0) return [];
+    const opened = Clipper.union([...region, ...AROUND_CARD], FillRule.NonZero);
+    // Just the far outside left: the region was the whole card.
+    return opened.length > 1 ? opened : [];
 }
 
 function pathLength(path: Point[]): number {
