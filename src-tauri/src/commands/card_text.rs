@@ -5,13 +5,11 @@
 //! image's size alongside; the frontend places them on the card, as only it
 //! knows the bleed.
 
-use std::path::Path;
-
-use image::RgbImage;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::card_text::{self, Corners, Settings, Stroke};
+use crate::card_text::{self, Corners, Settings, Stroke, StrokePoint};
+use crate::utils::image_file::open_image;
 
 /// A point in the card image, in pixels from its top-left corner.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS)]
@@ -78,21 +76,6 @@ pub struct TracedText {
     pub words: Vec<Vec<TracedStroke>>,
 }
 
-fn open_image(path: &str) -> Result<RgbImage, String> {
-    let name = Path::new(path)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string());
-    let image = image::ImageReader::open(path)
-        .map_err(|e| format!("Could not open {name}: {e}"))?
-        // The extension is not always what the file is.
-        .with_guessed_format()
-        .map_err(|e| format!("Could not read {name}: {e}"))?
-        .decode()
-        .map_err(|e| format!("Could not read {name} as an image: {e}"))?;
-    Ok(image.into_rgb8())
-}
-
 fn to_corners(points: &[ImagePoint]) -> Result<Corners, String> {
     match points {
         [a, b, c, d] => Ok([[a.x, a.y], [b.x, b.y], [c.x, c.y], [d.x, d.y]]),
@@ -100,21 +83,19 @@ fn to_corners(points: &[ImagePoint]) -> Result<Corners, String> {
     }
 }
 
-fn to_traced(stroke: Stroke) -> TracedStroke {
-    TracedStroke {
-        points: stroke
-            .points
-            .into_iter()
-            .map(|p| TracedPoint {
-                x: p.x,
-                y: p.y,
-                handle_in: p.handle_in.map(|[x, y]| ImagePoint { x, y }),
-                handle_out: p.handle_out.map(|[x, y]| ImagePoint { x, y }),
-                smooth: p.smooth,
-            })
-            .collect(),
-        closed: stroke.closed,
+/// An anchor as the frontend has it.
+pub(crate) fn traced_point(p: StrokePoint) -> TracedPoint {
+    TracedPoint {
+        x: p.x,
+        y: p.y,
+        handle_in: p.handle_in.map(|[x, y]| ImagePoint { x, y }),
+        handle_out: p.handle_out.map(|[x, y]| ImagePoint { x, y }),
+        smooth: p.smooth,
     }
+}
+
+fn to_traced(stroke: Stroke) -> TracedStroke {
+    TracedStroke { points: stroke.points.into_iter().map(traced_point).collect(), closed: stroke.closed }
 }
 
 /// Image work is slow next to an IPC call, so it runs off the async runtime.
@@ -174,11 +155,5 @@ mod tests {
         let point = ImagePoint { x: 1.0, y: 2.0 };
         assert_eq!(to_corners(&[point; 4]).unwrap(), [[1.0, 2.0]; 4]);
         assert!(to_corners(&[point; 3]).is_err());
-    }
-
-    #[test]
-    fn opening_a_missing_image_names_it() {
-        let error = open_image("C:/nowhere/at/all/card.png").unwrap_err();
-        assert!(error.contains("card.png"), "{error}");
     }
 }

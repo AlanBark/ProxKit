@@ -1,0 +1,431 @@
+import { create } from "zustand";
+import type { SmartSelection } from "../types/generated/SmartSelection";
+import {
+    downloadObjectModel, objectModelReady, prepareObjectSelect, selectColour, selectObject, selectionRings,
+    type ObjectPieceOnCard, type SmartSelectMode, type WandClickOnCard,
+} from "../utils/cardArt/smartSelect";
+import type { Point, Vertex } from "../utils/cardArt/types";
+import { keepSetting, savedFlag, savedNumber } from "./savedSettings";
+
+/**
+ * Card Art's smart select tool: the pieces clicked so far and the selection
+ * they make, until it is made into an area - and what a click under the
+ * pointer would take, shown before it is made.
+ *
+ * As in Photoshop, each click is a piece of its own: a plain click starts
+ * the selection again, Shift adds the piece and Alt cuts it out, and nothing
+ * already selected changes except where the piece meets it.
+ *
+ * Kept apart from the shapes and their undo history, as the text tool's
+ * review is - nothing here is part of the project until it is an area.
+ */
+
+/** Whether object select's model is here to use. */
+export type ModelStatus = "checking" | "missing" | "downloading" | "ready";
+
+/** How a click changes the selection: starts it again, adds to it, or cuts from it. */
+export type ClickKind = "new" | "add" | "subtract";
+
+/** What a click under the pointer would take. */
+export interface HoverPreview {
+    point: Point;
+    rings: Vertex[][];
+    /** The masks a click there could mean, and which this is, from the smallest. */
+    candidates: number;
+    chosen: number;
+}
+
+/** Out of 255 in each channel, as Photoshop's wand has it. */
+export const DEFAULT_TOLERANCE = 32;
+export const MAX_TOLERANCE = 255;
+
+/**
+ * How far edges may stray from the mask's, in mm. Coarser than traced text:
+ * object select's masks are only good to a tenth of a millimetre or two, and
+ * following them closer just follows their ripples.
+ */
+export const DEFAULT_SELECT_DEVIATION = 0.15;
+export const MIN_SELECT_DEVIATION = 0.01;
+export const MAX_SELECT_DEVIATION = 1;
+
+const MODE_KEY = "proxkit.cardArt.smartSelect.mode";
+const TOLERANCE_KEY = "proxkit.cardArt.smartSelect.tolerance";
+const CONTIGUOUS_KEY = "proxkit.cardArt.smartSelect.contiguous";
+const DEVIATION_KEY = "proxkit.cardArt.smartSelect.deviation";
+const FILL_HOLES_KEY = "proxkit.cardArt.smartSelect.fillHoles";
+
+interface SmartSelectState {
+    /** The card image being selected from, while the tool is on. */
+    imagePath: string | null;
+    bleed: number;
+    mode: SmartSelectMode;
+    /** Null until it has been checked. */
+    model: ModelStatus | null;
+    /** How much of the model has downloaded, from 0 to 1. */
+    downloaded: number;
+    /** The model reading the card - a few seconds the first time. */
+    preparing: boolean;
+    /** The selection being worked out. */
+    busy: boolean;
+    error: string | null;
+
+    /** Object select's pieces, in the order they were clicked. */
+    pieces: ObjectPieceOnCard[];
+    /** The wand's clicks. */
+    seeds: WandClickOnCard[];
+    /**
+     * Which of the masks a click could mean - from the smallest - to show and
+     * take; null for the one the model rates best. It stays as set, for the
+     * part, the object or the whole of whatever is pointed at next.
+     */
+    size: number | null;
+    /** The masks the last piece could have meant, and which it took. */
+    candidates: number;
+    chosen: number;
+    /** What a click under the pointer would take, if it is over the card. */
+    hover: HoverPreview | null;
+
+    /** Settings: the user's, kept between sessions. */
+    tolerance: number;
+    contiguous: boolean;
+    deviation: number;
+    fillHoles: boolean;
+
+    /** The selection's edges on the card: each piece's outside, then its holes. */
+    rings: Vertex[][];
+
+    /** Turns the tool on for the image at `imagePath`, with `bleed` mm round the card. */
+    open: (imagePath: string, bleed: number) => void;
+    close: () => void;
+    setMode: (mode: SmartSelectMode) => void;
+    downloadModel: () => Promise<void>;
+    /** Shows what a click at `point` would take; null when the pointer leaves. */
+    hoverAt: (point: Point | null) => void;
+    click: (point: Point, kind: ClickKind) => void;
+    /** Object select: the object in the box between two corners. */
+    box: (a: Point, b: Point, kind: ClickKind) => void;
+    /** Takes back the last piece. */
+    undoClick: () => void;
+    /** A smaller or larger reading of what is pointed at - or, with nothing pointed at, of the last piece. */
+    pick: (step: -1 | 1) => void;
+    /** Back to the size the model rates best. */
+    autoSize: () => void;
+    /** Drops the selection. */
+    clear: () => void;
+    /** The selection's rings, for an area, dropping the selection; null if there is none. */
+    take: () => Vertex[][] | null;
+    setTolerance: (value: number) => void;
+    setContiguous: (value: boolean) => void;
+    setDeviation: (mm: number) => void;
+    setFillHoles: (value: boolean) => void;
+}
+
+const empty = {
+    pieces: [],
+    seeds: [],
+    candidates: 0,
+    chosen: 0,
+    rings: [],
+    busy: false,
+    error: null,
+};
+
+function message(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
+}
+
+function savedMode(): SmartSelectMode {
+    try {
+        return localStorage.getItem(MODE_KEY) === "colour" ? "colour" : "object";
+    } catch {
+        return "object";
+    }
+}
+
+/** Counts selection requests, so a result arriving after a newer one, or after the tool closed, is dropped. */
+let run = 0;
+/** The same for hover previews, which are asked for apart from the selection. */
+let hoverRun = 0;
+/** A hover preview being worked out, and the point to show next when it is. */
+let hoverBusy = false;
+let hoverWanted: Point | null = null;
+
+export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
+    const edges = () => ({ deviation: get().deviation, holes: !get().fillHoles });
+
+    /** Works the selection out again from the pieces and settings. */
+    const refresh = async () => {
+        const mine = ++run;
+        const state = get();
+        const { imagePath, bleed, mode } = state;
+        const started = mode === "object" ? state.pieces.length > 0 : state.seeds.length > 0;
+        if (!imagePath || !started || (mode === "object" && state.model !== "ready")) {
+            set({ rings: [], candidates: 0, chosen: 0, busy: false });
+            return;
+        }
+        set({ busy: true, error: null });
+        try {
+            const selection = mode === "object"
+                ? await selectObject(imagePath, bleed, state.pieces, edges())
+                : await selectColour(imagePath, bleed, state.seeds, state.tolerance, state.contiguous, edges());
+            if (mine !== run) return;
+            set({
+                busy: false,
+                rings: selectionRings(selection, bleed),
+                candidates: selection.candidates,
+                chosen: selection.chosen,
+            });
+        } catch (error) {
+            if (mine !== run) return;
+            set({ busy: false, error: message(error) });
+        }
+    };
+
+    /** Works out the preview for the latest point asked for, one at a time. */
+    const pumpHover = async () => {
+        if (hoverBusy || !hoverWanted) return;
+        const point = hoverWanted;
+        hoverWanted = null;
+        const state = get();
+        const { imagePath, bleed, mode } = state;
+        if (!imagePath || (mode === "object" && state.model !== "ready")) return;
+        hoverBusy = true;
+        const mine = hoverRun;
+        try {
+            const preview: SmartSelection = mode === "object"
+                ? await selectObject(imagePath, bleed, [{ corners: [point], subtract: false, size: state.size }], edges(), true)
+                : await selectColour(imagePath, bleed, [{ point, subtract: false }], state.tolerance, state.contiguous, edges());
+            if (mine === hoverRun) {
+                set({
+                    hover: {
+                        point,
+                        rings: selectionRings(preview, bleed),
+                        candidates: preview.candidates,
+                        chosen: preview.chosen,
+                    },
+                });
+            }
+        } catch {
+            // Only a preview: the click itself says what went wrong.
+        } finally {
+            hoverBusy = false;
+            void pumpHover();
+        }
+    };
+
+    /** Shows the preview again where it was, after a setting it depends on changes. */
+    const rehover = () => {
+        const { hover } = get();
+        if (!hover) return;
+        hoverWanted = hover.point;
+        void pumpHover();
+    };
+
+    const dropHover = () => {
+        hoverRun++;
+        hoverWanted = null;
+        set({ hover: null });
+    };
+
+    /** Has the model read the card, ready for clicks. */
+    const prepare = async () => {
+        const { imagePath, model } = get();
+        if (!imagePath || model !== "ready") return;
+        set({ preparing: true });
+        try {
+            await prepareObjectSelect(imagePath);
+            if (get().imagePath === imagePath) set({ preparing: false });
+        } catch (error) {
+            if (get().imagePath === imagePath) set({ preparing: false, error: message(error) });
+        }
+    };
+
+    const checkModel = async () => {
+        set({ model: "checking" });
+        try {
+            const ready = await objectModelReady();
+            set({ model: ready ? "ready" : "missing" });
+            if (ready && get().mode === "object") void prepare();
+        } catch (error) {
+            set({ model: "missing", error: message(error) });
+        }
+    };
+
+    /** Adds a piece as a click of `kind` does; false if it means nothing. */
+    const addPiece = (piece: ObjectPieceOnCard, kind: ClickKind): boolean => {
+        const { pieces } = get();
+        // Cutting out of nothing leaves nothing.
+        if (kind === "subtract" && pieces.length === 0) return false;
+        set({ pieces: kind === "new" ? [piece] : [...pieces, piece] });
+        return true;
+    };
+
+    return {
+        imagePath: null,
+        bleed: 0,
+        mode: savedMode(),
+        model: null,
+        downloaded: 0,
+        preparing: false,
+        ...empty,
+        size: null,
+        hover: null,
+        tolerance: savedNumber(TOLERANCE_KEY, 0, MAX_TOLERANCE, DEFAULT_TOLERANCE),
+        contiguous: savedFlag(CONTIGUOUS_KEY, true),
+        deviation: savedNumber(DEVIATION_KEY, MIN_SELECT_DEVIATION, MAX_SELECT_DEVIATION, DEFAULT_SELECT_DEVIATION),
+        fillHoles: savedFlag(FILL_HOLES_KEY, false),
+
+        open: (imagePath, bleed) => {
+            const state = get();
+            if (state.imagePath === imagePath && state.bleed === bleed) return;
+            run++;
+            dropHover();
+            set({ ...empty, imagePath, bleed, preparing: false });
+            if (state.model === null || state.model === "checking") void checkModel();
+            else if (state.mode === "object") void prepare();
+        },
+
+        close: () => {
+            run++;
+            dropHover();
+            set({ ...empty, imagePath: null, preparing: false, size: null });
+        },
+
+        setMode: (mode) => {
+            if (mode === get().mode) return;
+            run++;
+            dropHover();
+            keepSetting(MODE_KEY, mode);
+            set({ ...empty, mode, size: null });
+            if (mode === "object") void prepare();
+        },
+
+        downloadModel: async () => {
+            if (get().model === "downloading") return;
+            set({ model: "downloading", downloaded: 0, error: null });
+            try {
+                await downloadObjectModel((fraction) => set({ downloaded: fraction }));
+                set({ model: "ready" });
+                await prepare();
+                await refresh();
+            } catch (error) {
+                set({ model: "missing", error: message(error) });
+            }
+        },
+
+        hoverAt: (point) => {
+            if (!point) {
+                dropHover();
+                return;
+            }
+            hoverWanted = point;
+            void pumpHover();
+        },
+
+        click: (point, kind) => {
+            const state = get();
+            if (state.mode === "object") {
+                // Takes what the preview showed: the size it was at.
+                const size = state.size ?? state.hover?.chosen ?? null;
+                if (!addPiece({ corners: [point], subtract: kind === "subtract", size }, kind)) return;
+            } else {
+                if (kind === "subtract" && state.seeds.length === 0) return;
+                const seed = { point, subtract: kind === "subtract" };
+                set({ seeds: kind === "new" ? [seed] : [...state.seeds, seed] });
+            }
+            void refresh();
+        },
+
+        box: (a, b, kind) => {
+            if (get().mode !== "object") return;
+            if (!addPiece({ corners: [a, b], subtract: kind === "subtract", size: null }, kind)) return;
+            void refresh();
+        },
+
+        undoClick: () => {
+            const state = get();
+            if (state.mode === "object") {
+                if (state.pieces.length === 0) return;
+                set({ pieces: state.pieces.slice(0, -1) });
+            } else {
+                if (state.seeds.length === 0) return;
+                set({ seeds: state.seeds.slice(0, -1) });
+            }
+            void refresh();
+        },
+
+        pick: (step) => {
+            const state = get();
+            if (state.mode !== "object") return;
+            const { hover } = state;
+            if (hover) {
+                if (hover.candidates < 2) return;
+                const size = Math.min(hover.candidates - 1, Math.max(0, hover.chosen + step));
+                if (size === hover.chosen) return;
+                set({ size });
+                rehover();
+                return;
+            }
+            // Nothing pointed at: the last piece clicked, if it was a click.
+            const last = state.pieces[state.pieces.length - 1];
+            if (!last || last.corners.length !== 1 || state.candidates < 2) return;
+            const size = Math.min(state.candidates - 1, Math.max(0, state.chosen + step));
+            if (size === state.chosen) return;
+            set({ size, pieces: [...state.pieces.slice(0, -1), { ...last, size }] });
+            void refresh();
+        },
+
+        autoSize: () => {
+            if (get().size === null) return;
+            set({ size: null });
+            rehover();
+        },
+
+        clear: () => {
+            run++;
+            set({ ...empty });
+        },
+
+        take: () => {
+            const { rings } = get();
+            if (rings.length === 0) return null;
+            run++;
+            set({ ...empty });
+            return rings;
+        },
+
+        setTolerance: (value) => {
+            const tolerance = Math.round(Math.min(MAX_TOLERANCE, Math.max(0, value)));
+            keepSetting(TOLERANCE_KEY, tolerance);
+            set({ tolerance });
+            if (get().mode === "colour") {
+                void refresh();
+                rehover();
+            }
+        },
+
+        setContiguous: (contiguous) => {
+            keepSetting(CONTIGUOUS_KEY, contiguous);
+            set({ contiguous });
+            if (get().mode === "colour") {
+                void refresh();
+                rehover();
+            }
+        },
+
+        setDeviation: (mm) => {
+            const deviation = Math.min(MAX_SELECT_DEVIATION, Math.max(MIN_SELECT_DEVIATION, mm));
+            keepSetting(DEVIATION_KEY, deviation);
+            set({ deviation });
+            void refresh();
+            rehover();
+        },
+
+        setFillHoles: (fillHoles) => {
+            keepSetting(FILL_HOLES_KEY, fillHoles);
+            set({ fillHoles });
+            void refresh();
+            rehover();
+        },
+    };
+});

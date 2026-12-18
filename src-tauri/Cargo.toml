@@ -52,6 +52,13 @@ rten-tensor = "0.24"
 centerline = "0.14"
 boostvoronoi = "0.12"
 vector-traits = { version = "0.6", features = ["glam"] }
+# Card Art's smart select. Objects are found by MobileSAM, also run by rten;
+# its model is downloaded on first use and checked against these hashes.
+# Selections' edges are traced by marching squares (contour, d3-contour's
+# port), with the holes in them.
+sha2 = "0.10"
+contour = "0.13"
+geo-types = "0.7"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros"] }

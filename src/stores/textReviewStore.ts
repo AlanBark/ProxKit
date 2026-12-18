@@ -3,6 +3,7 @@ import type { TracedText } from "../types/generated/TracedText";
 import {
     cardToImageLength, findCardText, traceCardText, wordsOnCard, type ImageSize, type TextWord,
 } from "../utils/cardArt/cardText";
+import { keepSetting, savedNumber } from "./savedSettings";
 
 /**
  * Card Art's text tracing, between finding the words on the card and tracing
@@ -29,26 +30,6 @@ export const DEFAULT_DEVIATION = 0.05;
 export const MIN_DEVIATION = 0.005;
 export const MAX_DEVIATION = 0.5;
 const DEVIATION_KEY = "proxkit.cardArt.deviation";
-
-/** A setting from the last session, if it is in range. */
-function saved(key: string, min: number, max: number, fallback: number): number {
-    try {
-        const value = localStorage.getItem(key);
-        const number = value === null ? NaN : Number(value);
-        return number >= min && number <= max ? number : fallback;
-    } catch {
-        return fallback;
-    }
-}
-
-/** Keeps a setting for next session, if it can. */
-function keep(key: string, value: number): void {
-    try {
-        localStorage.setItem(key, String(value));
-    } catch {
-        // Not kept for next time, then; this session still has it.
-    }
-}
 
 interface TextReviewState {
     /** Null when no text is being reviewed. */
@@ -111,18 +92,18 @@ let run = 0;
 
 export const useTextReviewStore = create<TextReviewState>((set, get) => ({
     ...idle,
-    penWidth: saved(PEN_WIDTH_KEY, MIN_PEN_WIDTH, MAX_PEN_WIDTH, DEFAULT_PEN_WIDTH),
-    deviation: saved(DEVIATION_KEY, MIN_DEVIATION, MAX_DEVIATION, DEFAULT_DEVIATION),
+    penWidth: savedNumber(PEN_WIDTH_KEY, MIN_PEN_WIDTH, MAX_PEN_WIDTH, DEFAULT_PEN_WIDTH),
+    deviation: savedNumber(DEVIATION_KEY, MIN_DEVIATION, MAX_DEVIATION, DEFAULT_DEVIATION),
 
     setPenWidth: (mm) => {
         const penWidth = Math.min(MAX_PEN_WIDTH, Math.max(MIN_PEN_WIDTH, mm));
-        keep(PEN_WIDTH_KEY, penWidth);
+        keepSetting(PEN_WIDTH_KEY, penWidth);
         set({ penWidth });
     },
 
     setDeviation: (mm) => {
         const deviation = Math.min(MAX_DEVIATION, Math.max(MIN_DEVIATION, mm));
-        keep(DEVIATION_KEY, deviation);
+        keepSetting(DEVIATION_KEY, deviation);
         set({ deviation });
     },
 

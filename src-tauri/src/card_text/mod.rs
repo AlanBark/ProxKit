@@ -24,6 +24,10 @@ use rayon::prelude::*;
 pub use centreline::Stroke;
 pub use detect::Corners;
 pub use settings::Settings;
+// Smart select draws its selections' edges with the same fitting, and
+// tidies them with the same bitmaps.
+pub(crate) use fit::{fit_stroke, FitSettings, StrokePoint};
+pub(crate) use mask::{components, Bitmap};
 
 /// A region of text found on the card: which line of text it is on, counting
 /// in reading order, and its box.

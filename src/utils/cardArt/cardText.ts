@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { CARD_DIMENSIONS } from "../../types/card";
 import type { FoundText } from "../../types/generated/FoundText";
 import type { ImagePoint } from "../../types/generated/ImagePoint";
+import type { TracedPoint } from "../../types/generated/TracedPoint";
 import type { TracedText } from "../../types/generated/TracedText";
 import { canLoop, makeVertex, roundPoint } from "./geometry";
 import { nextGroupName } from "./shapes";
@@ -59,6 +60,30 @@ export function imageToCard(point: ImagePoint, size: ImageSize, bleed: number): 
     };
 }
 
+/**
+ * Where a point on the card, in mm, falls in the image, as fractions of the
+ * image's width and height - which are known without knowing its pixels.
+ */
+export function cardToImageFraction(point: Point, bleed: number): Point {
+    return {
+        x: (point.x + bleed) / (CARD_DIMENSIONS.width + 2 * bleed),
+        y: (point.y + bleed) / (CARD_DIMENSIONS.height + 2 * bleed),
+    };
+}
+
+/** Anchors from the Rust side, in image pixels, as a path's vertices on the card. */
+export function tracedVertices(points: TracedPoint[], size: ImageSize, bleed: number): Vertex[] {
+    return points.map((point) => {
+        const at = roundPoint(imageToCard(point, size, bleed));
+        const offset = (handle: ImagePoint | null) => {
+            if (!handle) return undefined;
+            const end = imageToCard(handle, size, bleed);
+            return { x: end.x - at.x, y: end.y - at.y };
+        };
+        return makeVertex(at, { handleIn: offset(point.handleIn), handleOut: offset(point.handleOut), smooth: point.smooth });
+    });
+}
+
 /** The middle of a word's box on the card. */
 export function wordCentre(word: TextWord, size: ImageSize, bleed: number): Point {
     const points = word.corners.map((corner) => imageToCard(corner, size, bleed));
@@ -106,15 +131,7 @@ export function tracedLines(traced: TracedText, bleed: number, shapes: Shape[]):
         const group = nextGroupName("Text", [...shapes, ...lines]);
         let number = 1;
         for (const stroke of strokes) {
-            const points: Vertex[] = stroke.points.map((point) => {
-                const at = roundPoint(imageToCard(point, traced, bleed));
-                const offset = (handle: ImagePoint | null) => {
-                    if (!handle) return undefined;
-                    const end = imageToCard(handle, traced, bleed);
-                    return { x: end.x - at.x, y: end.y - at.y };
-                };
-                return makeVertex(at, { handleIn: offset(point.handleIn), handleOut: offset(point.handleOut), smooth: point.smooth });
-            });
+            const points = tracedVertices(stroke.points, traced, bleed);
             if (points.length < 2) continue;
             lines.push({
                 id: crypto.randomUUID(),

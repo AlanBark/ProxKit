@@ -3,8 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { CardArtCanvas } from "./CardArtCanvas";
 import { useCardArtStore, type CardArtTool } from "../../stores/cardArtStore";
+import { useSmartSelectStore } from "../../stores/smartSelectStore";
 import { useTextReviewStore } from "../../stores/textReviewStore";
 import type { FoundText } from "../../types/generated/FoundText";
+import type { SmartSelection } from "../../types/generated/SmartSelection";
 import type { TracedText } from "../../types/generated/TracedText";
 import type { AreaShape, LineShape } from "../../utils/cardArt/types";
 
@@ -643,6 +645,127 @@ describe("CardArtCanvas", () => {
             fireEvent.keyDown(svg, { key: "Escape" });
             expect(store().tool).toBe("text");
             expect(useTextReviewStore.getState().selected).toEqual([]);
+            fireEvent.keyDown(svg, { key: "Escape" });
+            expect(store().tool).toBe("select");
+        });
+    });
+
+    describe("smart select", () => {
+        const PATH = "C:/cards/card.png";
+
+        /** A square from 7 to 17 mm on the card: in a 690 x 940 image, 10px a mm with 3mm bleed. */
+        const SQUARE: SmartSelection = {
+            width: 690,
+            height: 940,
+            rings: [[
+                { x: 100, y: 100, handleIn: null, handleOut: null, smooth: false },
+                { x: 200, y: 100, handleIn: null, handleOut: null, smooth: false },
+                { x: 200, y: 200, handleIn: null, handleOut: null, smooth: false },
+                { x: 100, y: 200, handleIn: null, handleOut: null, smooth: false },
+            ]],
+            candidates: 3,
+            chosen: 1,
+        };
+
+        const selection = (svg: SVGSVGElement) => svg.querySelector("[data-testid='smart-selection'] path");
+        const callsTo = (command: string) => invoke.mock.calls.filter(([name]) => name === command).map(([, args]) => args);
+
+        beforeEach(() => {
+            localStorage.clear();
+            useSmartSelectStore.getState().close();
+            useSmartSelectStore.getState().setMode("object");
+            useSmartSelectStore.setState({ model: null });
+            invoke.mockImplementation(async (command: string) => {
+                if (command === "object_model_ready") return true;
+                if (command === "select_object" || command === "select_colour") return SQUARE;
+                return undefined;
+            });
+        });
+
+        it("needs the card's artwork on disk", () => {
+            setup();
+            expect(screen.getByRole("button", { name: "Smart select" }).hasAttribute("disabled")).toBe(true);
+        });
+
+        it("selects the object clicked, adds to it, and makes it an area, staying on for the next", async () => {
+            act(() => store().setImage({ kind: "path", path: PATH }));
+            const { svg, click } = setup();
+            fireEvent.keyDown(svg, { key: "w" });
+            expect(store().tool).toBe("smart");
+            await waitFor(() => expect(callsTo("prepare_object_select")).toEqual([{ path: PATH }]));
+
+            click(31.5, 44);
+            await waitFor(() => expect(selection(svg)).not.toBeNull());
+            expect(callsTo("select_object")[0].pieces).toEqual([{ corners: [{ x: 0.5, y: 0.5 }], subtract: false, size: null }]);
+            click(10, 44, { shiftKey: true });
+            await waitFor(() => expect(callsTo("select_object")).toHaveLength(2));
+            expect(callsTo("select_object")[1].pieces.map((p: { subtract: boolean }) => p.subtract)).toEqual([false, false]);
+
+            await waitFor(() => expect(useSmartSelectStore.getState().busy).toBe(false));
+            fireEvent.keyDown(svg, { key: "Enter" });
+            expect(store().shapes).toHaveLength(1);
+            const area = store().shapes[0] as AreaShape;
+            expect(area.kind).toBe("area");
+            expect(area.rings[0].map((v) => [v.x, v.y])).toEqual([[7, 7], [17, 7], [17, 17], [7, 17]]);
+            expect(store().selectedId).toBe(area.id);
+            expect(store().tool).toBe("smart");
+            expect(selection(svg)).toBeNull();
+
+            // With no clicks left to take back, undo takes back the area.
+            fireEvent.keyDown(svg, { key: "z", ctrlKey: true });
+            expect(store().shapes).toEqual([]);
+        });
+
+        it("selects in a box dragged round the object", async () => {
+            act(() => store().setImage({ kind: "path", path: PATH }));
+            const { svg, at } = setup();
+            useTool("smart");
+            await waitFor(() => expect(callsTo("prepare_object_select")).toHaveLength(1));
+            fireEvent.pointerDown(svg, { ...at(-3, -3), button: 0, pointerId: 1 });
+            fireEvent.pointerMove(svg, { ...at(30, 40), pointerId: 1 });
+            fireEvent.pointerMove(svg, { ...at(66, 91), pointerId: 1 });
+            fireEvent.pointerUp(svg, { ...at(66, 91), button: 0, pointerId: 1 });
+            await waitFor(() => expect(callsTo("select_object").some((args) => args.pieces[0].corners.length === 2)).toBe(true));
+            const boxed = callsTo("select_object").find((args) => args.pieces[0].corners.length === 2)!;
+            expect(boxed.pieces).toHaveLength(1);
+            expect(boxed.pieces[0].corners[0].x).toBeCloseTo(0);
+            expect(boxed.pieces[0].corners[1].y).toBeCloseTo(1);
+        });
+
+        it("shows what a click under the pointer would take, in the colour of what the click would do", async () => {
+            act(() => store().setImage({ kind: "path", path: PATH }));
+            const { svg, at } = setup();
+            useTool("smart");
+            await waitFor(() => expect(callsTo("prepare_object_select")).toHaveLength(1));
+            const preview = () => svg.querySelector("[data-testid='smart-preview']");
+
+            fireEvent.pointerMove(svg, { ...at(31.5, 44), pointerId: 1 });
+            await waitFor(() => expect(preview()).not.toBeNull());
+            expect(callsTo("select_object")[0].pieces).toEqual([{ corners: [{ x: 0.5, y: 0.5 }], subtract: false, size: null }]);
+            // Nothing is selected until it is clicked.
+            expect(useSmartSelectStore.getState().pieces).toEqual([]);
+            const plain = preview()!.getAttribute("stroke");
+
+            fireEvent.pointerMove(svg, { ...at(31.6, 44), pointerId: 1, altKey: true });
+            await waitFor(() => expect(preview()!.getAttribute("stroke")).not.toBe(plain));
+
+            fireEvent.pointerLeave(svg);
+            expect(preview()).toBeNull();
+        });
+
+        it("swaps to the wand with W again, and Escape clears the selection, then stops", async () => {
+            act(() => store().setImage({ kind: "path", path: PATH }));
+            const { svg, click } = setup();
+            fireEvent.keyDown(svg, { key: "w" });
+            fireEvent.keyDown(svg, { key: "w" });
+            expect(useSmartSelectStore.getState().mode).toBe("colour");
+            click(31.5, 44);
+            await waitFor(() => expect(selection(svg)).not.toBeNull());
+            expect(callsTo("select_colour")[0]).toMatchObject({ path: PATH, tolerance: 32, contiguous: true });
+
+            fireEvent.keyDown(svg, { key: "Escape" });
+            expect(selection(svg)).toBeNull();
+            expect(store().tool).toBe("smart");
             fireEvent.keyDown(svg, { key: "Escape" });
             expect(store().tool).toBe("select");
         });

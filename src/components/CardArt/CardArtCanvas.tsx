@@ -2,14 +2,17 @@ import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import type { PointerEvent as ReactPointerEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { Button, Tooltip } from "@heroui/react";
 import {
-    Contrast, Eye, Hand, Maximize, MousePointer2, PenLine, Pentagon, Redo2, ScanText, Scissors, Undo2, ZoomIn, ZoomOut,
+    Contrast, Eye, Hand, Maximize, MousePointer2, PenLine, Pentagon, Redo2, ScanText, Scissors, Undo2, WandSparkles, ZoomIn,
+    ZoomOut,
 } from "lucide-react";
 import { useCardArtStore, type CardArtTool } from "../../stores/cardArtStore";
+import { useSmartSelectStore, type ClickKind } from "../../stores/smartSelectStore";
 import { useTextReviewStore } from "../../stores/textReviewStore";
 import { CARD_DIMENSIONS } from "../../types/card";
 import { MTG_CORNER_RADIUS } from "../../utils/pdf/dxfGenerator";
 import { toDisplayUrl } from "../../utils/imageSource";
 import { tracedLines, wordsInRect } from "../../utils/cardArt/cardText";
+import { SmartSelectBar, SmartSelectionLayer } from "./SmartSelect";
 import { TextReviewBar, TextWordsLayer } from "./TextReview";
 import { Tip } from "./Tip";
 import {
@@ -134,6 +137,17 @@ type Drag =
         /** Shift adds what it takes in to the selection rather than replacing it. */
         adding: boolean;
         moved: boolean;
+    }
+    | {
+        /** A click of smart select - or, for object select, a box dragged round the object. */
+        kind: "smart";
+        pointerId: number;
+        startPoint: Point;
+        startX: number;
+        startY: number;
+        /** What the click does: from the keys held as it started. */
+        click: ClickKind;
+        moved: boolean;
     };
 
 /** A zoom made by holding Z and moving the pointer up or down. */
@@ -155,7 +169,13 @@ const TOOL_KEYS: Record<string, CardArtTool> = {
     o: "hole",
     l: "line",
     h: "pan",
+    w: "smart",
 };
+
+/** What a smart select click does with these keys held: Alt cuts out, Shift adds, else it starts again. */
+function clickKind(event: { altKey: boolean; shiftKey: boolean }): ClickKind {
+    return event.altKey ? "subtract" : event.shiftKey ? "add" : "new";
+}
 
 function clamp(value: number, min: number, max: number): number {
     return Math.min(max, Math.max(min, value));
@@ -679,6 +699,24 @@ export function CardArtCanvas() {
     const redoWords = useTextReviewStore((s) => s.redo);
     const cancelReview = useTextReviewStore((s) => s.cancel);
 
+    const smartMode = useSmartSelectStore((s) => s.mode);
+    const smartRings = useSmartSelectStore((s) => s.rings);
+    const smartPieces = useSmartSelectStore((s) => s.pieces);
+    const smartSeeds = useSmartSelectStore((s) => s.seeds);
+    const smartHover = useSmartSelectStore((s) => s.hover);
+    const hoverSmart = useSmartSelectStore((s) => s.hoverAt);
+    const openSmart = useSmartSelectStore((s) => s.open);
+    const closeSmart = useSmartSelectStore((s) => s.close);
+    const setSmartMode = useSmartSelectStore((s) => s.setMode);
+    const clickSmart = useSmartSelectStore((s) => s.click);
+    const boxSmart = useSmartSelectStore((s) => s.box);
+    const undoSmartClick = useSmartSelectStore((s) => s.undoClick);
+    const pickSmart = useSmartSelectStore((s) => s.pick);
+    const clearSmart = useSmartSelectStore((s) => s.clear);
+    const smartStarted = smartPieces.length > 0 || smartSeeds.length > 0;
+    // What a click would do with the keys held now, for the preview's colour.
+    const [smartKind, setSmartKind] = useState<ClickKind>("new");
+
     const imageUrl = useMemo(() => toDisplayUrl(image), [image]);
     const imageFailed = !!imageUrl && failedUrl === imageUrl;
     const layers = useMemo(() => adjustedLayers(shapes), [shapes]);
@@ -727,6 +765,27 @@ export function CardArtCanvas() {
 
     // The text is found in the image file itself, so it has to be one on disk.
     const imagePath = image?.kind === "path" ? image.path : null;
+
+    // Smart select reads the image file too. It is on for the card's image
+    // while its tool is, and starts over if the image or its bleed changes.
+    useEffect(() => {
+        if (tool !== "smart") return;
+        if (imagePath) openSmart(imagePath, bleed);
+        else setTool("select");
+    }, [tool, imagePath, bleed, openSmart, setTool]);
+    useEffect(() => {
+        if (tool !== "smart") closeSmart();
+    }, [tool, closeSmart]);
+    useEffect(() => closeSmart, [closeSmart]);
+
+    /** The selection as a new area, selected. The tool stays on for the next. */
+    const makeSmartArea = () => {
+        const rings = useSmartSelectStore.getState().take();
+        if (!rings) return;
+        const area: AreaShape = { ...createArea(rings[0], useCardArtStore.getState().shapes), rings };
+        commit((list) => [...list, area]);
+        select(area.id);
+    };
 
     /** Finds the words on the card, to choose which to trace. */
     const startText = () => {
@@ -889,6 +948,8 @@ export function CardArtCanvas() {
                 if (zoomHold.current) return;
                 if (drawing && draftPoints.length > 0) {
                     setDraft({ tool, points: draftPoints.slice(0, -1) });
+                } else if (tool === "smart" && smartStarted && !event.shiftKey) {
+                    undoSmartClick();
                 } else if (event.shiftKey) {
                     redoStep();
                 } else {
@@ -916,6 +977,13 @@ export function CardArtCanvas() {
                 else selectShapes(shapes.filter((shape) => !shape.hidden).map((shape) => shape.id));
                 return;
             }
+            if (tool === "smart" && (key === "Shift" || key === "Alt")) {
+                // Held to add or cut out: the preview says which. Alt alone
+                // would otherwise move focus to the window's menu.
+                if (key === "Alt") event.preventDefault();
+                setSmartKind(clickKind(event));
+                return;
+            }
             if (mod || event.altKey) return;
 
             if (key === " ") {
@@ -934,7 +1002,11 @@ export function CardArtCanvas() {
                 return;
             }
             if (key === "Escape") {
-                if (tool === "text") {
+                if (tool === "smart") {
+                    // Drops the selection first, then stops.
+                    if (smartStarted || smartRings.length > 0) clearSmart();
+                    else setTool("select");
+                } else if (tool === "text") {
                     // Clears the selection first, then stops.
                     if (selectedWords.length > 0) selectWords([]);
                     else cancelReview();
@@ -945,9 +1017,10 @@ export function CardArtCanvas() {
                 return;
             }
             if (key === "Enter") {
-                if (!onCanvas || !(drawing || tool === "text")) return;
+                if (!onCanvas || !(drawing || tool === "text" || tool === "smart")) return;
                 event.preventDefault();
                 if (tool === "text") void traceText();
+                else if (tool === "smart") makeSmartArea();
                 else finishDraft(closes);
                 return;
             }
@@ -955,6 +1028,7 @@ export function CardArtCanvas() {
                 if (!onCanvas) return;
                 event.preventDefault();
                 if (tool === "text") deleteWords();
+                else if (tool === "smart") undoSmartClick();
                 else if (draftPoints.length > 0) setDraft({ tool, points: draftPoints.slice(0, -1) });
                 else if (tool === "select") deleteSelection();
                 return;
@@ -962,6 +1036,13 @@ export function CardArtCanvas() {
             if (key.toLowerCase() === "t") {
                 if (tool === "text") cancelReview();
                 else startText();
+                return;
+            }
+
+            // A smaller or larger reading of a smart select click; by the
+            // keys' place, as their characters differ between layouts.
+            if (tool === "smart" && (event.code === "BracketLeft" || event.code === "BracketRight")) {
+                pickSmart(event.code === "BracketLeft" ? -1 : 1);
                 return;
             }
 
@@ -980,6 +1061,14 @@ export function CardArtCanvas() {
             const shortcut = TOOL_KEYS[key.toLowerCase()];
             if (shortcut) {
                 if (shortcut === "hole" && !hasHoleTarget) return;
+                if (shortcut === "smart") {
+                    if (!imagePath) return;
+                    // Pressed again, it swaps between object select and the wand.
+                    if (tool === "smart") {
+                        setSmartMode(smartMode === "object" ? "colour" : "object");
+                        return;
+                    }
+                }
                 setTool(shortcut);
             } else if (key.toLowerCase() === "f") {
                 setView(null);
@@ -990,6 +1079,7 @@ export function CardArtCanvas() {
             }
         };
         const onKeyUp = (event: KeyboardEvent) => {
+            if (event.key === "Shift" || event.key === "Alt") setSmartKind(clickKind(event));
             if (event.key === " ") setSpaceHeld(false);
             else if (event.key === "z" || event.key === "Z") endZoomHold();
         };
@@ -1053,6 +1143,21 @@ export function CardArtCanvas() {
                 startX: event.clientX,
                 startY: event.clientY,
                 adding,
+                moved: false,
+            };
+            capture(event);
+            return;
+        }
+
+        if (tool === "smart") {
+            // Clicks go through the shapes to the image under them.
+            dragRef.current = {
+                kind: "smart",
+                pointerId: event.pointerId,
+                startPoint: point,
+                startX: event.clientX,
+                startY: event.clientY,
+                click: clickKind(event),
                 moved: false,
             };
             capture(event);
@@ -1199,6 +1304,11 @@ export function CardArtCanvas() {
         if (hold) return;
 
         const drag = dragRef.current;
+        if (tool === "smart" && !drag && !spaceHeld) {
+            // Shows what a click here would take.
+            hoverSmart(point);
+            setSmartKind(clickKind(event));
+        }
         if (!drag || drag.pointerId !== event.pointerId) return;
 
         if (drag.kind === "pan") {
@@ -1211,6 +1321,15 @@ export function CardArtCanvas() {
             if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) {
                 return;
             }
+            drag.moved = true;
+            setMarquee([drag.startPoint, point]);
+        } else if (drag.kind === "smart") {
+            // Object select's box round the object. The wand only clicks.
+            if (smartMode !== "object") return;
+            if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) {
+                return;
+            }
+            if (!drag.moved) hoverSmart(null);
             drag.moved = true;
             setMarquee([drag.startPoint, point]);
         } else if (drag.kind === "place") {
@@ -1275,6 +1394,11 @@ export function CardArtCanvas() {
         }
         if (drag.kind === "pan") {
             setIsPanning(false);
+        } else if (drag.kind === "smart") {
+            setMarquee(null);
+            const point = toCard(event);
+            if (drag.moved && point) boxSmart(drag.startPoint, point, drag.click);
+            else clickSmart(drag.startPoint, drag.click);
         } else if (drag.kind === "place") {
             // The draft is the canvas's own until it is finished.
         } else if (drag.kind === "marquee") {
@@ -1335,7 +1459,7 @@ export function CardArtCanvas() {
         ? "grabbing"
         : tool === "pan" || spaceHeld
           ? "grab"
-          : drawing
+          : drawing || tool === "smart"
             ? "crosshair"
             : "default");
 
@@ -1358,7 +1482,10 @@ export function CardArtCanvas() {
                     onPointerMove={handlePointerMove}
                     onPointerUp={handlePointerUp}
                     onPointerCancel={handlePointerUp}
-                    onPointerLeave={() => setCursor(null)}
+                    onPointerLeave={() => {
+                        setCursor(null);
+                        if (tool === "smart") hoverSmart(null);
+                    }}
                     onDoubleClick={handleDoubleClick}
                     onContextMenu={(event) => event.preventDefault()}
                 >
@@ -1431,11 +1558,22 @@ export function CardArtCanvas() {
                             />
                         ))}
 
-                        {selected && !selected.hidden && tool !== "pan" && tool !== "text" && (
+                        {selected && !selected.hidden && tool !== "pan" && tool !== "text" && tool !== "smart" && (
                             <Handles shape={selected} scale={activeView.scale} activeVertex={activeVertex} />
                         )}
 
-                        {tool === "select" && marquee && <SelectionBox corners={marquee} />}
+                        {(tool === "select" || tool === "smart") && marquee && <SelectionBox corners={marquee} />}
+
+                        {tool === "smart" && (
+                            <SmartSelectionLayer
+                                rings={smartRings}
+                                pieces={smartPieces}
+                                seeds={smartSeeds}
+                                hover={marquee ? null : smartHover}
+                                hoverKind={smartKind}
+                                scale={activeView.scale}
+                            />
+                        )}
 
                         {tool === "text" && reviewSize && (
                             <TextWordsLayer
@@ -1491,10 +1629,21 @@ export function CardArtCanvas() {
                     >
                         <ScanText className="w-4 h-4" />
                     </ToolButton>
+                    <ToolButton
+                        name="Smart select"
+                        keys="W, again for the wand"
+                        isActive={tool === "smart"}
+                        isDisabled={!imagePath}
+                        disabledNote="Choose the card's artwork first"
+                        onPress={() => setTool(tool === "smart" ? "select" : "smart")}
+                    >
+                        <WandSparkles className="w-4 h-4" />
+                    </ToolButton>
                     <ToolButton name="Pan" keys="H" isActive={tool === "pan"} onPress={() => setTool("pan")}>
                         <Hand className="w-4 h-4" />
                     </ToolButton>
                 </div>
+                {tool === "smart" && <SmartSelectBar onMakeArea={makeSmartArea} onClose={() => setTool("select")} />}
                 {tool === "text" && (
                     <TextReviewBar
                         onTrace={() => void traceText()}
