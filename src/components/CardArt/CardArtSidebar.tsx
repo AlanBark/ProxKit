@@ -326,7 +326,8 @@ export function CardArtSidebar({ saveState }: { saveState: SaveState }) {
                         <div className="flex flex-col gap-2">
                             <span className="text-xs opacity-60">
                                 A DXF for each colour of area, and one for the lines - a job each in
-                                Studio. Give areas for the same job the same colour.
+                                Studio. Give areas for the same job the same colour. Every file is the
+                                card's size, so centring them lines them up.
                             </span>
                             <DxfFileList parts={parts} base={fileBase(exportName)} />
                         </div>
@@ -336,8 +337,9 @@ export function CardArtSidebar({ saveState }: { saveState: SaveState }) {
                         Include the card outline in each DXF
                     </Switch>
                     <span className="text-xs opacity-60 -mt-2">
-                        For lining the files up with the card, and with each other, in Studio.
-                        Coordinates start at the card's bottom-left corner.
+                        Without it, a dot just off two of the card's corners marks out its size.
+                        Open the files in Studio with DXF set to As-is (Preferences, Import), or
+                        they are scaled to fit the page.
                     </span>
 
                     {exportError && <p className="text-sm text-danger break-words">{exportError}</p>}

@@ -1,7 +1,8 @@
 import { DXF_FOOTER, DXF_HEADER, MTG_CORNER_RADIUS, generateDxfRectangle } from "../pdf/dxfGenerator";
 import { canLoop, shapePaths } from "./geometry";
 import { areaFillPaths, areasAbove } from "./patterns";
-import { LINE_COLOUR, areaColours, colourName } from "./shapes";
+import { keepOnCard } from "./regions";
+import { AREA_COLOURS, LINE_COLOUR, areaColours, colourName } from "./shapes";
 import { MIN_AREA_POINTS, MIN_LINE_POINTS, type Point, type Shape } from "./types";
 
 /**
@@ -9,20 +10,53 @@ import { MIN_AREA_POINTS, MIN_LINE_POINTS, type Point, type Shape } from "./type
  *
  * The origin is the card's bottom-left corner. Where the card sits on the mat
  * is not decided yet, so the file describes the card alone and is positioned
- * in Studio - the card outline is there to line it up against.
+ * in Studio.
  *
  * A card's sketch is several jobs on the cutter, each with its own tool -
  * embossing a pattern, inking the lettering, inking a flat fill - and Studio
  * runs a file as one job. So the sketch is split into files: one for each
  * colour of area, and one for all the lines.
+ *
+ * Every file is the card's size, so centring them on one another in Studio
+ * lines them up: the pen never leaves the card, and the card's outline - or,
+ * without it, a dot just off two of its corners - marks out its box.
  */
 
 export const CARD_ART_LAYERS = {
     card: "CARD_OUTLINE",
+    corners: "CORNER_MARKS",
     areaOutline: "AREA_OUTLINES",
     areaFill: "AREA_FILL",
     line: "LINES",
 } as const;
+
+/**
+ * The DXF colour each canvas colour is written in: the nearest of AutoCAD's
+ * Color Index, the numbered colours every DXF reader knows. Studio shows a
+ * file's lines in it, and its Send panel can sort lines by colour.
+ */
+const DXF_COLOURS = new Map<string, number>([
+    [AREA_COLOURS[0], 4], // cyan
+    [AREA_COLOURS[1], 30], // orange
+    [AREA_COLOURS[2], 70], // lime
+    [AREA_COLOURS[3], 190], // violet
+    [AREA_COLOURS[4], 1], // red
+    [AREA_COLOURS[5], 110], // green
+    [AREA_COLOURS[6], 150], // blue
+    [LINE_COLOUR, 6], // magenta, for the lines' pink
+]);
+
+/** The DXF colour for a canvas colour, or the reader's default for one not listed. */
+export function dxfColour(colour: string | undefined): number | undefined {
+    return colour === undefined ? undefined : DXF_COLOURS.get(colour.toLowerCase());
+}
+
+/**
+ * How far each corner mark reaches in from the corner of the card's box,
+ * along both edges, in mm. The rounded corner is a millimetre further in
+ * still, so the mark is drawn just off the card.
+ */
+const CORNER_MARK_MM = 0.2;
 
 /** One file of the sketch: the areas of one colour, or every line. */
 export interface DxfPart {
@@ -92,19 +126,38 @@ function formatMm(value: number): string {
  * Card y runs down from the top edge and DXF y runs up from the bottom, so y
  * is flipped here and nowhere else. Without it the design comes out upside
  * down - and mirrored, which for text is the giveaway.
+ *
+ * `colour` is a DXF colour number; without one the reader's default is used.
  */
-function polyline(points: Point[], closed: boolean, layer: string, cardHeight: number): string {
-    const lines = ["0", "LWPOLYLINE", "8", layer, "90", String(points.length), "70", closed ? "1" : "0"];
+function polyline(points: Point[], closed: boolean, layer: string, cardHeight: number, colour?: number): string {
+    const lines = ["0", "LWPOLYLINE", "8", layer];
+    if (colour !== undefined) lines.push("62", String(colour));
+    lines.push("90", String(points.length), "70", closed ? "1" : "0");
     for (const p of points) {
         lines.push("10", formatMm(p.x), "20", formatMm(cardHeight - p.y));
     }
     return lines.join("\n");
 }
 
+/**
+ * A dot just off two opposite corners of the card - the bottom-left and the
+ * top-right - so the file's extent is the card's box even when its drawing
+ * covers less of it. Each runs in from the box's corner towards the card,
+ * stopping short of the rounded corner.
+ */
+function cornerMarks(cardWidth: number, cardHeight: number): string[] {
+    const m = CORNER_MARK_MM;
+    return [
+        [{ x: 0, y: cardHeight }, { x: m, y: cardHeight - m }],
+        [{ x: cardWidth, y: 0 }, { x: cardWidth - m, y: m }],
+    ].map((mark) => polyline(mark, false, CARD_ART_LAYERS.corners, cardHeight));
+}
+
 export function generateCardArtDxf(input: CardArtDxfInput): string {
     const { cardWidth, cardHeight } = input;
     const only = input.only ? new Set(input.only) : null;
     const drawn = (shape: Shape) => !shape.hidden && (!only || only.has(shape.id));
+    const colours = areaColours(input.shapes);
     const entities: string[] = [];
 
     if (input.includeCardOutline) {
@@ -114,6 +167,8 @@ export function generateCardArtDxf(input: CardArtDxfInput): string {
             CARD_ART_LAYERS.card,
             input.cornerRadius ?? MTG_CORNER_RADIUS
         ));
+    } else {
+        entities.push(...cornerMarks(cardWidth, cardHeight));
     }
 
     // Areas before lines, matching the canvas: fill first, then its outline,
@@ -123,22 +178,28 @@ export function generateCardArtDxf(input: CardArtDxfInput): string {
     const above = areasAbove(input.shapes);
     for (const shape of input.shapes) {
         if (!drawn(shape) || shape.kind !== "area") continue;
+        const colour = dxfColour(colours.get(shape.id));
         for (const path of areaFillPaths(shape, above.get(shape.id))) {
-            entities.push(polyline(path, false, CARD_ART_LAYERS.areaFill, cardHeight));
+            entities.push(polyline(path, false, CARD_ART_LAYERS.areaFill, cardHeight, colour));
         }
         if (shape.outline) {
             for (const ring of shapePaths(shape)) {
                 if (ring.length < MIN_AREA_POINTS) continue;
-                entities.push(polyline(ring, true, CARD_ART_LAYERS.areaOutline, cardHeight));
+                for (const piece of keepOnCard(ring, true)) {
+                    entities.push(polyline(piece.points, piece.closed, CARD_ART_LAYERS.areaOutline, cardHeight, colour));
+                }
             }
         }
     }
 
+    const lineColour = dxfColour(LINE_COLOUR);
     for (const shape of input.shapes) {
         if (!drawn(shape) || shape.kind !== "line") continue;
         const [path] = shapePaths(shape);
         if (!path || path.length < MIN_LINE_POINTS) continue;
-        entities.push(polyline(path, shape.closed && canLoop(shape.points), CARD_ART_LAYERS.line, cardHeight));
+        for (const piece of keepOnCard(path, shape.closed && canLoop(shape.points))) {
+            entities.push(polyline(piece.points, piece.closed, CARD_ART_LAYERS.line, cardHeight, lineColour));
+        }
     }
 
     return [DXF_HEADER, ...entities, DXF_FOOTER].join("\n");

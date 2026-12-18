@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { CARD_ART_LAYERS, dxfFileName, dxfParts, generateCardArtDxf } from "./dxf";
-import { AREA_COLOURS } from "./shapes";
+import { CARD_RING } from "./card";
+import { CARD_ART_LAYERS, dxfColour, dxfFileName, dxfParts, generateCardArtDxf } from "./dxf";
+import { AREA_COLOURS, LINE_COLOUR } from "./shapes";
 import type { AreaShape, LineShape, Shape } from "./types";
 
 const CARD = { cardWidth: 63, cardHeight: 88 };
 
 interface Polyline {
     layer: string;
+    colour?: number;
     closed: boolean;
     points: { x: number; y: number }[];
 }
@@ -24,12 +26,33 @@ function polylines(dxf: string): Polyline[] {
             if (current) result.push(current);
         } else if (current) {
             if (code === "8") current.layer = value;
+            if (code === "62") current.colour = Number(value);
             if (code === "70") current.closed = value === "1";
             if (code === "10") current.points.push({ x: Number(value), y: NaN });
             if (code === "20") current.points[current.points.length - 1].y = Number(value);
         }
     }
     return result;
+}
+
+/** The polylines that draw the shapes, without the corner marks. */
+function penPaths(dxf: string): Polyline[] {
+    return polylines(dxf).filter((p) => p.layer !== CARD_ART_LAYERS.corners);
+}
+
+/** Whether a DXF point lies off the rounded card, by more than `by` mm. */
+function offCard(p: { x: number; y: number }, by = 0): boolean {
+    const r = 2.5;
+    const nearest = { x: Math.min(Math.max(p.x, r), CARD.cardWidth - r), y: Math.min(Math.max(p.y, r), CARD.cardHeight - r) };
+    return Math.hypot(p.x - nearest.x, p.y - nearest.y) > r + by;
+}
+
+/** Everything the file draws, as a box. */
+function extent(dxf: string) {
+    const points = polylines(dxf).flatMap((p) => p.points);
+    const xs = points.map((p) => p.x);
+    const ys = points.map((p) => p.y);
+    return { minX: Math.min(...xs), minY: Math.min(...ys), maxX: Math.max(...xs), maxY: Math.max(...ys) };
 }
 
 const line: LineShape = {
@@ -62,7 +85,7 @@ describe("generateCardArtDxf", () => {
     });
 
     it("flips y, so the top of the card is the top of the drawing", () => {
-        const [path] = polylines(dxfOf([line]));
+        const [path] = penPaths(dxfOf([line]));
         // Card y = 10 is 10 mm below the top edge; DXF measures up from the bottom.
         expect(path.points).toEqual([{ x: 5, y: 78 }, { x: 20, y: 78 }, { x: 20, y: 58 }]);
         expect(path.closed).toBe(false);
@@ -70,7 +93,7 @@ describe("generateCardArtDxf", () => {
     });
 
     it("writes an area's fill and then its closed outline", () => {
-        const paths = polylines(dxfOf([box]));
+        const paths = penPaths(dxfOf([box]));
         const fill = paths.filter((p) => p.layer === CARD_ART_LAYERS.areaFill);
         const outline = paths.filter((p) => p.layer === CARD_ART_LAYERS.areaOutline);
 
@@ -89,27 +112,27 @@ describe("generateCardArtDxf", () => {
             rings: [[{ x: 20, y: 5 }, { x: 40, y: 5 }, { x: 40, y: 25 }, { x: 20, y: 25 }]],
             fill: { type: "none", params: {} },
         };
-        const fill = polylines(dxfOf([box, over])).filter((p) => p.layer === CARD_ART_LAYERS.areaFill);
+        const fill = penPaths(dxfOf([box, over])).filter((p) => p.layer === CARD_ART_LAYERS.areaFill);
         expect(fill.length).toBeGreaterThan(0);
         for (const path of fill) {
             for (const p of path.points) expect(p.x).toBeLessThanOrEqual(20 + 1e-6);
         }
         // Hidden, it covers nothing.
-        const uncovered = polylines(dxfOf([box, { ...over, hidden: true }])).filter((p) => p.layer === CARD_ART_LAYERS.areaFill);
+        const uncovered = penPaths(dxfOf([box, { ...over, hidden: true }])).filter((p) => p.layer === CARD_ART_LAYERS.areaFill);
         expect(Math.max(...uncovered.flatMap((path) => path.points.map((p) => p.x)))).toBeCloseTo(30);
     });
 
     it("leaves out the outline when the area does not draw one", () => {
-        const paths = polylines(dxfOf([{ ...box, outline: false }]));
+        const paths = penPaths(dxfOf([{ ...box, outline: false }]));
         expect(paths.some((p) => p.layer === CARD_ART_LAYERS.areaOutline)).toBe(false);
     });
 
     it("leaves out hidden shapes", () => {
-        expect(polylines(dxfOf([{ ...line, hidden: true }]))).toHaveLength(0);
+        expect(penPaths(dxfOf([{ ...line, hidden: true }]))).toHaveLength(0);
     });
 
     it("closes a looped line", () => {
-        const [path] = polylines(dxfOf([{ ...line, closed: true }]));
+        const [path] = penPaths(dxfOf([{ ...line, closed: true }]));
         expect(path.closed).toBe(true);
     });
 
@@ -121,8 +144,58 @@ describe("generateCardArtDxf", () => {
         expect(withOutline.match(/\nARC\n/g)).toHaveLength(4);
     });
 
+    it("comes out the card's size without the outline, framed by a mark just off two of its corners", () => {
+        const dxf = dxfOf([box]);
+        expect(extent(dxf)).toEqual({ minX: 0, minY: 0, maxX: 63, maxY: 88 });
+        const marks = polylines(dxf).filter((p) => p.layer === CARD_ART_LAYERS.corners);
+        expect(marks).toHaveLength(2);
+        // Off the card, with room to spare for the pen's width.
+        for (const p of marks.flatMap((mark) => mark.points)) expect(offCard(p, 0.5)).toBe(true);
+        // With it, the outline is the frame.
+        expect(dxfOf([box], true)).not.toContain(CARD_ART_LAYERS.corners);
+    });
+
+    it("keeps outlines and lines on the card, cut where they run off it", () => {
+        const overhanging: AreaShape = {
+            ...box,
+            fill: { type: "none", params: {} },
+            rings: [[{ x: -5, y: 10 }, { x: 30, y: 10 }, { x: 30, y: 20 }, { x: -5, y: 20 }]],
+        };
+        const offEdge: LineShape = { ...line, id: "l2", points: [{ x: -4, y: 40 }, { x: 20, y: 40 }] };
+        const paths = penPaths(dxfOf([overhanging, offEdge]));
+        for (const p of paths.flatMap((path) => path.points)) expect(offCard(p, 0.011)).toBe(false);
+
+        // The three sides on the card, as one open stroke.
+        const outline = paths.filter((p) => p.layer === CARD_ART_LAYERS.areaOutline);
+        expect(outline).toHaveLength(1);
+        expect(outline[0].closed).toBe(false);
+        expect(outline[0].points).toHaveLength(4);
+        const [stroke] = paths.filter((p) => p.layer === CARD_ART_LAYERS.line);
+        expect(stroke.points[0].x).toBeCloseTo(0, 1);
+        expect(stroke.points[1]).toEqual({ x: 20, y: 48 });
+    });
+
+    it("keeps an outline along the card's own edge whole, as a background's is", () => {
+        const background: AreaShape = { ...box, fill: { type: "none", params: {} }, rings: [[...CARD_RING]] };
+        const [outline] = penPaths(dxfOf([background]));
+        expect(outline.closed).toBe(true);
+        expect(extent(dxfOf([background]))).toEqual({ minX: 0, minY: 0, maxX: 63, maxY: 88 });
+    });
+
+    it("draws each shape in the DXF colour nearest its colour on the canvas", () => {
+        const paths = polylines(dxfOf([{ ...box, colour: AREA_COLOURS[1] }, line]));
+        const areaColours = paths.filter((p) => p.layer === CARD_ART_LAYERS.areaFill || p.layer === CARD_ART_LAYERS.areaOutline).map((p) => p.colour);
+        expect(new Set(areaColours)).toEqual(new Set([30]));
+        expect(paths.filter((p) => p.layer === CARD_ART_LAYERS.line).map((p) => p.colour)).toEqual([6]);
+        expect(paths.filter((p) => p.layer === CARD_ART_LAYERS.corners).map((p) => p.colour)).toEqual([undefined, undefined]);
+        // Each colour its own, so Studio can tell them apart.
+        const numbers = [...AREA_COLOURS, LINE_COLOUR].map(dxfColour);
+        expect(numbers.every((n) => n !== undefined)).toBe(true);
+        expect(new Set(numbers).size).toBe(numbers.length);
+    });
+
     it("draws areas before lines, as the canvas does", () => {
-        const layers = polylines(dxfOf([line, box])).map((p) => p.layer);
+        const layers = penPaths(dxfOf([line, box])).map((p) => p.layer);
         expect(layers[layers.length - 1]).toBe(CARD_ART_LAYERS.line);
         expect(layers[0]).toBe(CARD_ART_LAYERS.areaFill);
     });
@@ -133,7 +206,7 @@ describe("generateCardArtDxf", () => {
             fill: { type: "none", params: {} },
             rings: [box.rings[0].map((v, i) => (i === 2 ? { ...v, handleIn: { x: 0, y: -4 }, handleOut: { x: -6, y: 0 }, smooth: true } : v))],
         };
-        const [outline] = polylines(dxfOf([rounded]));
+        const [outline] = penPaths(dxfOf([rounded]));
         expect(outline.points.length).toBeGreaterThan(10);
         expect(outline.points).toContainEqual({ x: 30, y: 68 });
         // The edge between the two top corners stays one straight segment.

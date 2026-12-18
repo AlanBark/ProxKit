@@ -1,6 +1,8 @@
 import {
     Clipper, Clipper64, ClipperOffset, ClipType, EndType, FillRule, JoinType, type Path64, type Paths64,
 } from "@countertype/clipper2-ts";
+import { CARD_DIMENSIONS } from "../../types/card";
+import { MTG_CORNER_RADIUS } from "../pdf/dxfGenerator";
 import { CARD_POLYGON } from "./card";
 import { curvePath, makeVertex, roundPoint } from "./geometry";
 import type { AreaShape, Point, Vertex } from "./types";
@@ -364,4 +366,39 @@ export function clipToRegion(paths: readonly Point[][], region: Paths64): Point[
         for (const path of inside) clipped.push(fromClipper(path));
     }
     return joinPieces([...kept, ...clipped]).filter((path) => pathLength(path) >= MIN_PIECE_MM);
+}
+
+/**
+ * How far past the card's edge a point may be and still count as on it, in
+ * mm: enough for the edge itself - the card's own outline, as a background's
+ * is - to stay whole, with its corners' curves a hair outside true circles.
+ */
+const ON_CARD_SLACK_MM = 0.01;
+
+/** The card, grown by the slack: what a pen path is cut to. */
+const ON_CARD_REGION: Paths64 = inset(CARD_REGION, -ON_CARD_SLACK_MM * SCALE);
+
+/** Whether a point is on the card, round its rounded corners. */
+function isOnCard(p: Point): boolean {
+    const { width, height } = CARD_DIMENSIONS;
+    const r = MTG_CORNER_RADIUS;
+    const nearest = { x: Math.min(Math.max(p.x, r), width - r), y: Math.min(Math.max(p.y, r), height - r) };
+    return Math.hypot(p.x - nearest.x, p.y - nearest.y) <= r + ON_CARD_SLACK_MM;
+}
+
+/** A pen path, and whether it joins its last point back to its first. */
+export interface PenPath {
+    points: Point[];
+    closed: boolean;
+}
+
+/**
+ * What of a pen path is on the card: all of it, as it was, if it never leaves
+ * - the card is convex, so a path whose points are all on it is - or else the
+ * pieces of it on the card, open where it was cut.
+ */
+export function keepOnCard(points: Point[], closed: boolean): PenPath[] {
+    if (points.every(isOnCard)) return [{ points, closed }];
+    const path = closed ? [...points, points[0]] : points;
+    return clipToRegion([path], ON_CARD_REGION).map((piece) => ({ points: piece, closed: false }));
 }
