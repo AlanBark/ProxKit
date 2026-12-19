@@ -2,6 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { CARD_DIMENSIONS } from "../../types/card";
 import type { ModelDownload } from "../../types/generated/ModelDownload";
 import type { ObjectModel } from "../../types/generated/ObjectModel";
+import type { SelectionEdges } from "../../types/generated/SelectionEdges";
 import type { SmartSelection } from "../../types/generated/SmartSelection";
 import { cardToImageFraction, tracedVertices } from "./cardText";
 import { MIN_AREA_POINTS, type Point, type Vertex } from "./types";
@@ -83,6 +84,17 @@ export interface EdgeSettings {
     deviation: number;
     /** Whether holes are kept, rather than filled in. */
     holes: boolean;
+    /** How far out to grow the selection first, in mm; none if not given. */
+    grow?: number;
+}
+
+/** Edge settings as Rust takes them, in fractions of the image's width. */
+function edgesFor(edges: EdgeSettings, bleed: number): SelectionEdges {
+    return {
+        deviation: widthFraction(edges.deviation, bleed),
+        holes: edges.holes,
+        grow: widthFraction(edges.grow ?? 0, bleed),
+    };
 }
 
 /**
@@ -108,8 +120,7 @@ export function selectObject(
             subtract: piece.subtract,
             size: piece.size,
         })),
-        deviation: widthFraction(edges.deviation, bleed),
-        holes: edges.holes,
+        edges: edgesFor(edges, bleed),
     });
 }
 
@@ -130,8 +141,7 @@ export function selectColour(
         clicks: clicks.map((click) => ({ ...cardToImageFraction(click.point, bleed), subtract: click.subtract })),
         tolerance,
         contiguous,
-        deviation: widthFraction(edges.deviation, bleed),
-        holes: edges.holes,
+        edges: edgesFor(edges, bleed),
     });
 }
 

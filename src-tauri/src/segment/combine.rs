@@ -235,6 +235,27 @@ pub fn subtract(selection: &mut [f32], piece: &[f32], width: usize, height: usiz
     }
 }
 
+/// Grows `field` by `by` pixels all round: everywhere within `by` of where
+/// it is above 0 comes in, so its edge moves `by` out.
+pub fn grow(field: &mut [f32], width: usize, height: usize, by: f32) {
+    if by <= 0.0 {
+        return;
+    }
+    let Some(window) = window_round(field, width, height, by.ceil() as usize + 2) else { return };
+    let to_inside = nearest(|i| field[i] > 0.0, width, window);
+    for y in 0..window.height() {
+        for x in 0..window.width() {
+            let i = (window.y0 + y) * width + window.x0 + x;
+            if field[i] <= 0.0 {
+                let [dx, dy] = to_inside[y * window.width() + x];
+                // Measured from the middle of the nearest pixel in, whose
+                // edge is half a pixel out from it.
+                field[i] = by + EDGE - dx.hypot(dy);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -388,5 +409,25 @@ mod tests {
         let mut selection = rect(5, 5, 85, 55);
         subtract(&mut selection, &rect(30, 20, 50, 40), W, H);
         assert_eq!(inside(&selection), 80 * 50 - 20 * 20);
+    }
+
+    #[test]
+    fn grows_a_field_by_a_set_distance_all_round() {
+        let mut field = rect(30, 20, 60, 40);
+        grow(&mut field, W, H, 3.0);
+        // Three pixels further out on every side, and no further.
+        assert!(is_in(&field, 27, 30) && !is_in(&field, 26, 30));
+        assert!(is_in(&field, 62, 30) && !is_in(&field, 63, 30));
+        assert!(is_in(&field, 45, 17) && !is_in(&field, 45, 16));
+        assert!(is_in(&field, 45, 42) && !is_in(&field, 45, 43));
+        // Rounded at the corners, as a distance is.
+        assert!(is_in(&field, 28, 18) && !is_in(&field, 27, 17));
+        // Nothing to grow, and growing by nothing, change nothing.
+        let mut empty = vec![-1.0; W * H];
+        grow(&mut empty, W, H, 3.0);
+        assert_eq!(inside(&empty), 0);
+        let mut same = rect(30, 20, 60, 40);
+        grow(&mut same, W, H, 0.0);
+        assert_eq!(same, rect(30, 20, 60, 40));
     }
 }

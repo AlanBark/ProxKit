@@ -1,8 +1,8 @@
 import { memo } from "react";
 import { Button, NumberInput, Progress, Spinner, Switch, Tooltip } from "@heroui/react";
-import { Download, Minus, Plus } from "lucide-react";
+import { Download, Minus, Plus, Scissors } from "lucide-react";
 import {
-    MAX_SELECT_DEVIATION, MAX_TOLERANCE, MIN_SELECT_DEVIATION, useSmartSelectStore, type ClickKind, type HoverPreview,
+    MAX_SELECT_DEVIATION, MAX_TOLERANCE, MIN_SELECT_DEVIATION, shownHover, useSmartSelectStore, type ClickKind, type HoverPreview,
 } from "../../stores/smartSelectStore";
 import { curveData } from "../../utils/cardArt/geometry";
 import { OBJECT_MODELS, type ObjectModel, type ObjectPieceOnCard, type WandClickOnCard } from "../../utils/cardArt/smartSelect";
@@ -82,11 +82,23 @@ function percent(fraction: number): string {
     return `${Math.round(fraction * 100)}%`;
 }
 
+/** What the cut button says it cuts: the area by name, or how many. */
+function cutLabel(areas: string[]): string {
+    if (areas.length === 1) return `Cut from ${areas[0]}`;
+    return areas.length > 1 ? `Cut from ${areas.length} areas` : "Cut from area";
+}
+
 /**
  * Smart select's own controls, under the tools while it is on: object select
- * or the magic wand, their settings, and making the selection an area.
+ * or the magic wand, their settings, and making the selection an area - or
+ * cutting it out of the areas in `cutFrom`, by name.
  */
-export function SmartSelectBar({ onMakeArea, onClose }: { onMakeArea: () => void; onClose: () => void }) {
+export function SmartSelectBar({ onMakeArea, cutFrom, onCut, onClose }: {
+    onMakeArea: () => void;
+    cutFrom: string[];
+    onCut: () => void;
+    onClose: () => void;
+}) {
     const mode = useSmartSelectStore((s) => s.mode);
     const objectModel = useSmartSelectStore((s) => s.objectModel);
     const model = useSmartSelectStore((s) => s.model);
@@ -95,7 +107,8 @@ export function SmartSelectBar({ onMakeArea, onClose }: { onMakeArea: () => void
     const preparing = useSmartSelectStore((s) => s.preparing);
     const busy = useSmartSelectStore((s) => s.busy);
     const error = useSmartSelectStore((s) => s.error);
-    const hover = useSmartSelectStore((s) => s.hover);
+    // The preview shown, if any: what the size controls then work on.
+    const hover = useSmartSelectStore(shownHover);
     const lastCandidates = useSmartSelectStore((s) => s.candidates);
     const lastChosen = useSmartSelectStore((s) => s.chosen);
     const size = useSmartSelectStore((s) => s.size);
@@ -122,8 +135,8 @@ export function SmartSelectBar({ onMakeArea, onClose }: { onMakeArea: () => void
     const working = busy || (mode === "object" && preparing);
     const about = OBJECT_MODELS[objectModel];
     const hint = mode === "object"
-        ? "Point at an object to see what a click takes, then click. Shift adds, Alt cuts out; [ and ] change the size."
-        : "Point at a colour to see what a click takes, then click. Shift adds, Alt cuts out.";
+        ? "Point at an object to see what a click takes, then click. Shift adds, Alt cuts out; [ and ] change the size. Enter makes an area; Delete cuts it out of the area under it."
+        : "Point at a colour to see what a click takes, then click. Shift adds, Alt cuts out. Enter makes an area; Delete cuts it out of the area under it.";
     // SAM 2.1 without a graphics card reads each card in seconds, not a third of one.
     const slow = mode === "object" && objectModel === "sam21Large" && onGpu === false;
 
@@ -288,6 +301,31 @@ export function SmartSelectBar({ onMakeArea, onClose }: { onMakeArea: () => void
                     <span className="flex">
                         <Button size="sm" radius="sm" color="primary" isDisabled={!hasSelection} onPress={onMakeArea}>
                             Make area
+                        </Button>
+                    </span>
+                </Tooltip>
+                <Tooltip
+                    content={
+                        <Tip
+                            name="Cut from area"
+                            keys="Delete"
+                            note="Takes the selection out of the selected area - or, if it is not over a selected area, the area on top under it. It cuts a little past the selection, so no thin strip is left where both follow one edge."
+                        />
+                    }
+                    placement="bottom"
+                    delay={400}
+                >
+                    <span className="flex">
+                        <Button
+                            size="sm"
+                            radius="sm"
+                            color="danger"
+                            variant="flat"
+                            isDisabled={!hasSelection || cutFrom.length === 0}
+                            onPress={onCut}
+                            startContent={<Scissors className="w-4 h-4 shrink-0" />}
+                        >
+                            <span className="truncate max-w-40">{cutLabel(cutFrom)}</span>
                         </Button>
                     </span>
                 </Tooltip>

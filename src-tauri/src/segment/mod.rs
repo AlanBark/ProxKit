@@ -306,18 +306,31 @@ fn nothing(width: usize, height: usize) -> Vec<f32> {
     vec![f32::NEG_INFINITY; width * height]
 }
 
+/// How a selection's edges are traced.
+#[derive(Clone, Copy, Debug)]
+pub struct EdgeSettings {
+    /// How far edges may stray from the masks', as a fraction of the image's width.
+    pub deviation: f32,
+    /// Whether holes are kept, rather than filled in.
+    pub holes: bool,
+    /// How far out to grow the selection first, as a fraction of the image's width.
+    pub grow: f32,
+}
+
 /// The edges round a selection's field, in the original image's pixels.
-fn edges(mut field: Vec<f32>, working: &Working, deviation: f32, holes: bool) -> Result<Vec<Vec<StrokePoint>>, String> {
+fn edges(mut field: Vec<f32>, working: &Working, settings: EdgeSettings) -> Result<Vec<Vec<StrokePoint>>, String> {
     // Never added to: out, by a finite amount, for tracing.
     field.iter_mut().filter(|v| v.is_infinite()).for_each(|v| *v = -1.0);
     let (width, height) = working.size();
+    combine::grow(&mut field, width, height, settings.grow.max(0.0) * width as f32);
+    let EdgeSettings { deviation, holes, .. } = settings;
     let settings = OutlineSettings { min_area: MIN_AREA, deviation: deviation * width as f32, holes };
     Ok(to_image(outline(&field, width, height, 0.0, &settings)?, working))
 }
 
-/// The selection `pieces` make, in turn, found by `model`: each added or cut out. Edges stray
-/// at most `deviation` from the masks'; holes are left out unless `holes`.
-/// The selection's `candidates` and `chosen` are the last piece's.
+/// The selection `pieces` make, in turn, found by `model`: each added or cut
+/// out, then traced as `edges` says. The selection's `candidates` and
+/// `chosen` are the last piece's.
 ///
 /// Places are given as fractions of the image's width and height, and the
 /// deviation as a fraction of its width: the editor stretches the image over
@@ -329,8 +342,7 @@ pub fn select_object(
     model: ObjectModel,
     path: &str,
     pieces: &[ObjectPiece],
-    deviation: f32,
-    holes: bool,
+    edges: EdgeSettings,
     preview: bool,
 ) -> Result<Selection, String> {
     let finder = Finder::load(models, model)?;
@@ -354,7 +366,7 @@ pub fn select_object(
     Ok(Selection {
         width: working.width,
         height: working.height,
-        rings: edges(selection, &working, deviation, holes)?,
+        rings: self::edges(selection, &working, edges)?,
         candidates,
         chosen,
     })
@@ -364,14 +376,7 @@ pub fn select_object(
 /// `tolerance` (out of 255) of the one clicked - only where they touch it if
 /// `contiguous` - and adds them to the selection or cuts them out of it. As
 /// `select_object` otherwise.
-pub fn select_colour(
-    path: &str,
-    seeds: &[Seed],
-    tolerance: f32,
-    contiguous: bool,
-    deviation: f32,
-    holes: bool,
-) -> Result<Selection, String> {
+pub fn select_colour(path: &str, seeds: &[Seed], tolerance: f32, contiguous: bool, edges: EdgeSettings) -> Result<Selection, String> {
     let (_, working) = working(path)?;
     let (width, height) = working.size();
     let mut selection = nothing(width, height);
@@ -386,7 +391,7 @@ pub fn select_colour(
             combine::add(&mut selection, &field, width, height);
         }
     }
-    let rings = edges(selection, &working, deviation, holes)?;
+    let rings = self::edges(selection, &working, edges)?;
     let candidates = usize::from(!rings.is_empty());
     Ok(Selection { width: working.width, height: working.height, rings, candidates, chosen: 0 })
 }
@@ -395,6 +400,11 @@ pub fn select_colour(
 mod tests {
     use super::*;
     use image::{Rgb, RgbImage};
+
+    /// Edges straying at most `deviation`, holes kept, not grown.
+    fn traced(deviation: f32) -> EdgeSettings {
+        EdgeSettings { deviation, holes: true, grow: 0.0 }
+    }
 
     /// A card-shaped image: a dark frame, a light box in it, and a red disc.
     fn card(path: &Path) {
@@ -421,8 +431,7 @@ mod tests {
             &[Seed { x: 300.0 / 630.0, y: 700.0 / 880.0, subtract: false }],
             32.0,
             true,
-            1.0 / 630.0,
-            true,
+            traced(1.0 / 630.0),
         )
         .unwrap();
         let _ = std::fs::remove_file(&path);
@@ -438,6 +447,23 @@ mod tests {
     }
 
     #[test]
+    fn grows_the_selection_when_asked() {
+        let path = std::env::temp_dir().join(format!("proxkit-wand-grow-{}.png", std::process::id()));
+        card(&path);
+        let seeds = [Seed { x: 300.0 / 630.0, y: 700.0 / 880.0, subtract: false }];
+        // Ten image pixels out all round; the working image is 1024 / 880 times the size.
+        let grown = EdgeSettings { grow: 10.0 / 630.0, ..traced(1.0 / 630.0) };
+        let selection = select_colour(path.to_str().unwrap(), &seeds, 32.0, true, grown).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let ring = &selection.rings[0];
+        let (left, right) = ring.iter().fold((f32::MAX, f32::MIN), |(l, r), p| (l.min(p.x), r.max(p.x)));
+        let (top, bottom) = ring.iter().fold((f32::MAX, f32::MIN), |(t, b), p| (t.min(p.y), b.max(p.y)));
+        let near = |v: f32, want: f32| (v - want).abs() < 1.5;
+        assert!(near(left, 50.0) && near(right, 580.0), "{left} {right}");
+        assert!(near(top, 510.0) && near(bottom, 830.0), "{top} {bottom}");
+    }
+
+    #[test]
     fn the_wand_takes_away_what_alt_clicks_pick() {
         let path = std::env::temp_dir().join(format!("proxkit-wand-subtract-{}.png", std::process::id()));
         card(&path);
@@ -447,7 +473,7 @@ mod tests {
             // ...and the frame again, taken away.
             Seed { x: 0.02, y: 0.02, subtract: true },
         ];
-        let selection = select_colour(path.to_str().unwrap(), &seeds, 32.0, true, 0.002, true).unwrap();
+        let selection = select_colour(path.to_str().unwrap(), &seeds, 32.0, true, traced(0.002)).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(selection.rings.is_empty());
         assert_eq!(selection.candidates, 0);
@@ -476,7 +502,7 @@ mod tests {
             .into_iter()
             .map(|[x, y]| Seed { x, y, subtract: false })
             .collect();
-        let selection = select_colour(path.to_str().unwrap(), &seeds, 32.0, true, 1.0 / 600.0, true).unwrap();
+        let selection = select_colour(path.to_str().unwrap(), &seeds, 32.0, true, traced(1.0 / 600.0)).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(selection.rings.len(), 1, "one piece, with no crack down the middle");
         // Every anchor on the two colours' outside edge: no notch or bump where they meet.
@@ -551,7 +577,7 @@ mod tests {
 
         for (n, click) in clicks(&points).into_iter().enumerate() {
             let started = std::time::Instant::now();
-            let first = select_object(models, model, &card, &[piece(click, None)], deviation, true, false).unwrap();
+            let first = select_object(models, model, &card, &[piece(click, None)], traced(deviation), false).unwrap();
             println!("click {n}: {} masks, chose {}, in {:?}", first.candidates, first.chosen, started.elapsed());
             {
                 let finder = Finder::load(models, model).unwrap();
@@ -562,7 +588,7 @@ mod tests {
                 println!("  scores, smallest first: {}", scores.join(", "));
             }
             for choice in 0..first.candidates {
-                let selection = select_object(models, model, &card, &[piece(click, Some(choice))], deviation, true, false).unwrap();
+                let selection = select_object(models, model, &card, &[piece(click, Some(choice))], traced(deviation), false).unwrap();
                 let anchors: usize = selection.rings.iter().map(Vec::len).sum();
                 println!("  mask {choice}: {} rings, {anchors} anchors", selection.rings.len());
                 draw(&image, &selection, &[click], &out.join(format!("click{n}_mask{choice}.png")));
@@ -581,7 +607,7 @@ mod tests {
             let join: Vec<[f32; 2]> = parsed.iter().map(|(c, _)| *c).collect();
             let pieces: Vec<ObjectPiece> = parsed.iter().map(|&(c, size)| piece(c, size)).collect();
             let started = std::time::Instant::now();
-            let joined = select_object(models, model, &card, &pieces, deviation, true, false).unwrap();
+            let joined = select_object(models, model, &card, &pieces, traced(deviation), false).unwrap();
             println!("joined {} clicks: {} rings, in {:?}", join.len(), joined.rings.len(), started.elapsed());
             draw(&image, &joined, &join, &out.join("joined.png"));
 
@@ -602,7 +628,7 @@ mod tests {
             let laid = Selection {
                 width: working.width,
                 height: working.height,
-                rings: edges(laid, &working, deviation, true).unwrap(),
+                rings: edges(laid, &working, traced(deviation)).unwrap(),
                 candidates: 0,
                 chosen: 0,
             };

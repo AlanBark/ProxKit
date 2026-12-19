@@ -73,17 +73,27 @@ export function visibleRegion(area: AreaShape, above: readonly AreaShape[]): Pat
     return Clipper.difference(onCard, covering, FillRule.NonZero);
 }
 
+/** Whether two regions overlap - rather than only touching, or being apart. */
+function overlap(a: Paths64, b: Paths64): boolean {
+    if (a.length === 0 || b.length === 0) return false;
+    const shared = Clipper.intersect(a, b, FillRule.NonZero);
+    return Math.abs(Clipper.areaPaths(shared)) / (SCALE * SCALE) > TOUCHING_MM2;
+}
+
 /** Whether any two of the areas overlap - rather than only touching, or being apart. */
 export function anyOverlap(areas: AreaShape[]): boolean {
     const regions = areas.map(areaRegion);
     for (let i = 0; i < regions.length; i++) {
         for (let j = i + 1; j < regions.length; j++) {
-            if (regions[i].length === 0 || regions[j].length === 0) continue;
-            const shared = Clipper.intersect(regions[i], regions[j], FillRule.NonZero);
-            if (Math.abs(Clipper.areaPaths(shared)) / (SCALE * SCALE) > TOUCHING_MM2) return true;
+            if (overlap(regions[i], regions[j])) return true;
         }
     }
     return false;
+}
+
+/** Whether the area overlaps what `rings` enclose, filled even-odd. */
+export function overlapsRings(area: AreaShape, rings: Vertex[][]): boolean {
+    return overlap(areaRegion(area), regionOf(rings.map((ring) => curvePath(ring, true))));
 }
 
 /**

@@ -680,6 +680,7 @@ describe("CardArtCanvas", () => {
                 models: { mobileSam: null, sam21Large: null },
                 model: null,
                 onGpu: null,
+                kind: "new",
             });
             invoke.mockImplementation(async (command: string) => {
                 if (command === "object_model_ready") return true;
@@ -776,11 +777,87 @@ describe("CardArtCanvas", () => {
             expect(useSmartSelectStore.getState().pieces).toEqual([]);
             const plain = preview()!.getAttribute("stroke");
 
-            fireEvent.pointerMove(svg, { ...at(31.6, 44), pointerId: 1, altKey: true });
+            fireEvent.pointerMove(svg, { ...at(31.6, 44), pointerId: 1, shiftKey: true });
             await waitFor(() => expect(preview()!.getAttribute("stroke")).not.toBe(plain));
 
             fireEvent.pointerLeave(svg);
             expect(preview()).toBeNull();
+        });
+
+        it("once something is selected, shows the preview only while Shift or Alt is held", async () => {
+            act(() => store().setImage({ kind: "path", path: PATH }));
+            const { svg, at, click } = setup();
+            useTool("smart");
+            await waitFor(() => expect(callsTo("prepare_object_select")).toHaveLength(1));
+            const preview = () => svg.querySelector("[data-testid='smart-preview']");
+
+            click(31.5, 44);
+            await waitFor(() => expect(selection(svg)).not.toBeNull());
+            fireEvent.pointerMove(svg, { ...at(20, 30), pointerId: 1 });
+            await waitFor(() => expect(useSmartSelectStore.getState().hover?.point).toEqual({ x: 20, y: 30 }));
+            expect(preview()).toBeNull();
+
+            fireEvent.keyDown(window, { key: "Shift", shiftKey: true });
+            await waitFor(() => expect(preview()).not.toBeNull());
+            fireEvent.keyUp(window, { key: "Shift" });
+            await waitFor(() => expect(preview()).toBeNull());
+            fireEvent.keyDown(window, { key: "Alt", altKey: true });
+            await waitFor(() => expect(preview()).not.toBeNull());
+            fireEvent.keyUp(window, { key: "Alt" });
+            await waitFor(() => expect(preview()).toBeNull());
+        });
+
+        it("cuts the selection out of the area under it with Delete, as one undo step", async () => {
+            // A selection over the left half of the square, 7 to 12 mm across.
+            const HALF: SmartSelection = {
+                ...SQUARE,
+                rings: [[
+                    { x: 50, y: 50, handleIn: null, handleOut: null, smooth: false },
+                    { x: 150, y: 50, handleIn: null, handleOut: null, smooth: false },
+                    { x: 150, y: 250, handleIn: null, handleOut: null, smooth: false },
+                    { x: 50, y: 250, handleIn: null, handleOut: null, smooth: false },
+                ]],
+            };
+            act(() => store().setImage({ kind: "path", path: PATH }));
+            const { svg, click } = setup();
+            useTool("smart");
+            await waitFor(() => expect(callsTo("prepare_object_select")).toHaveLength(1));
+            click(12, 12);
+            await waitFor(() => expect(selection(svg)).not.toBeNull());
+            await waitFor(() => expect(useSmartSelectStore.getState().busy).toBe(false));
+            fireEvent.keyDown(svg, { key: "Enter" });
+            const made = store().shapes[0] as AreaShape;
+            expect(made.name).toBe("Area 1");
+
+            invoke.mockImplementation(async (command: string) => (command === "select_object" ? HALF : true));
+            click(9, 12);
+            await waitFor(() => expect(screen.getByRole("button", { name: /Cut from Area 1/ }).hasAttribute("disabled")).toBe(false));
+            fireEvent.keyDown(svg, { key: "Delete" });
+            await waitFor(() => expect((store().shapes[0] as AreaShape).rings[0]).not.toEqual(made.rings[0]));
+            // The cut asked for the selection grown past its edge.
+            expect(callsTo("select_object").at(-1)!.edges.grow).toBeGreaterThan(0);
+            const left = store().shapes[0] as AreaShape;
+            expect(left.id).toBe(made.id);
+            const xs = left.rings[0].map((v) => v.x);
+            expect(Math.min(...xs)).toBeCloseTo(12);
+            expect(Math.max(...xs)).toBeCloseTo(17);
+            expect(store().selectedId).toBe(made.id);
+            expect(useSmartSelectStore.getState().pieces).toEqual([]);
+
+            fireEvent.keyDown(svg, { key: "z", ctrlKey: true });
+            expect((store().shapes[0] as AreaShape).rings).toEqual(made.rings);
+        });
+
+        it("takes back the last click with Backspace", async () => {
+            act(() => store().setImage({ kind: "path", path: PATH }));
+            const { svg, click } = setup();
+            useTool("smart");
+            await waitFor(() => expect(callsTo("prepare_object_select")).toHaveLength(1));
+            click(10, 10);
+            click(20, 10, { shiftKey: true });
+            expect(useSmartSelectStore.getState().pieces).toHaveLength(2);
+            fireEvent.keyDown(svg, { key: "Backspace" });
+            expect(useSmartSelectStore.getState().pieces).toHaveLength(1);
         });
 
         it("swaps to the wand with W again, and Escape clears the selection, then stops", async () => {

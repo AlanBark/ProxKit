@@ -51,6 +51,15 @@ export const DEFAULT_SELECT_DEVIATION = 0.15;
 export const MIN_SELECT_DEVIATION = 0.01;
 export const MAX_SELECT_DEVIATION = 1;
 
+/**
+ * How much further than the deviation a cut out of an area reaches past the
+ * selection, in mm. The area's edge and the selection's each stray up to the
+ * deviation from what they were traced from, so where both follow one edge
+ * of the art they can lie that far apart - and a cut only to the selection's
+ * edge would leave a thin strip of the area along it.
+ */
+export const CUT_MARGIN = 0.05;
+
 const MODE_KEY = "proxkit.cardArt.smartSelect.mode";
 const OBJECT_MODEL_KEY = "proxkit.cardArt.smartSelect.objectModel";
 const TOLERANCE_KEY = "proxkit.cardArt.smartSelect.tolerance";
@@ -92,8 +101,10 @@ interface SmartSelectState {
     /** The masks the last piece could have meant, and which it took. */
     candidates: number;
     chosen: number;
-    /** What a click under the pointer would take, if it is over the card. */
+    /** What a click under the pointer would take, if it is over the card - shown as `shownHover` says. */
     hover: HoverPreview | null;
+    /** What a click would do, by the keys held now. */
+    kind: ClickKind;
 
     /** Settings: the user's, kept between sessions. */
     tolerance: number;
@@ -114,6 +125,8 @@ interface SmartSelectState {
     downloadModel: () => Promise<void>;
     /** Shows what a click at `point` would take; null when the pointer leaves. */
     hoverAt: (point: Point | null) => void;
+    /** What a click would do now: Shift or Alt pressed or let go. */
+    setKind: (kind: ClickKind) => void;
     click: (point: Point, kind: ClickKind) => void;
     /** Takes back the last piece. */
     undoClick: () => void;
@@ -125,6 +138,11 @@ interface SmartSelectState {
     clear: () => void;
     /** The selection's rings, for an area, dropping the selection; null if there is none. */
     take: () => Vertex[][] | null;
+    /**
+     * The selection grown by `CUT_MARGIN` past the deviation, to cut out of
+     * areas; null if there is none, or it changes before this is ready.
+     */
+    cutShape: () => Promise<Vertex[][] | null>;
     setTolerance: (value: number) => void;
     setContiguous: (value: boolean) => void;
     setDeviation: (mm: number) => void;
@@ -140,6 +158,22 @@ const empty = {
     busy: false,
     error: null,
 };
+
+/** Whether anything has been clicked to select. */
+function started(state: SmartSelectState): boolean {
+    return state.mode === "object" ? state.pieces.length > 0 : state.seeds.length > 0;
+}
+
+/**
+ * The preview to show of what a click would take. Before anything is
+ * selected, what a click starts; after, only while Shift or Alt is held - what
+ * it would add or cut out - not a new selection under the pointer all the
+ * while. Cutting out of nothing does nothing, so shows nothing.
+ */
+export function shownHover(state: SmartSelectState): HoverPreview | null {
+    const shown = started(state) ? state.kind !== "new" : state.kind !== "subtract";
+    return shown ? state.hover : null;
+}
 
 function message(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
@@ -186,8 +220,7 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
         const mine = ++run;
         const state = get();
         const { imagePath, bleed, mode } = state;
-        const started = mode === "object" ? state.pieces.length > 0 : state.seeds.length > 0;
-        if (!imagePath || !started || (mode === "object" && state.model !== "ready")) {
+        if (!imagePath || !started(state) || (mode === "object" && state.model !== "ready")) {
             set({ rings: [], candidates: 0, chosen: 0, busy: false });
             return;
         }
@@ -308,6 +341,7 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
         ...empty,
         size: null,
         hover: null,
+        kind: "new",
         tolerance: savedNumber(TOLERANCE_KEY, 0, MAX_TOLERANCE, DEFAULT_TOLERANCE),
         contiguous: savedFlag(CONTIGUOUS_KEY, true),
         deviation: savedNumber(DEVIATION_KEY, MIN_SELECT_DEVIATION, MAX_SELECT_DEVIATION, DEFAULT_SELECT_DEVIATION),
@@ -393,6 +427,10 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
             void pumpHover();
         },
 
+        setKind: (kind) => {
+            if (kind !== get().kind) set({ kind });
+        },
+
         click: (point, kind) => {
             const state = get();
             if (state.mode === "object") {
@@ -422,7 +460,7 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
         pick: (step) => {
             const state = get();
             if (state.mode !== "object") return;
-            const { hover } = state;
+            const hover = shownHover(state);
             if (hover) {
                 if (hover.candidates < 2) return;
                 const size = Math.min(hover.candidates - 1, Math.max(0, hover.chosen + step));
@@ -457,6 +495,24 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
             run++;
             set({ ...empty });
             return rings;
+        },
+
+        cutShape: async () => {
+            const state = get();
+            const { imagePath, bleed, mode } = state;
+            if (!imagePath || state.rings.length === 0) return null;
+            const mine = run;
+            const grown = { ...edges(), grow: state.deviation + CUT_MARGIN };
+            try {
+                const selection = mode === "object"
+                    ? await selectObject(state.objectModel, imagePath, bleed, state.pieces, grown)
+                    : await selectColour(imagePath, bleed, state.seeds, state.tolerance, state.contiguous, grown);
+                if (mine !== run) return null;
+                return selectionRings(selection, bleed);
+            } catch (error) {
+                if (mine === run) set({ error: message(error) });
+                return null;
+            }
         },
 
         setTolerance: (value) => {

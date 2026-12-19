@@ -14,7 +14,7 @@ use tauri::{AppHandle, Manager};
 use ts_rs::TS;
 
 use super::card_text::{traced_point, ImagePoint, TracedPoint};
-use crate::segment::{self, Seed, Selection};
+use crate::segment::{self, EdgeSettings, Seed, Selection};
 
 /// Which model object select finds things with: MobileSAM, quick on the
 /// processor, or SAM 2.1 Large, far finer, on the graphics card.
@@ -63,6 +63,25 @@ pub struct WandClick {
     pub x: f32,
     pub y: f32,
     pub subtract: bool,
+}
+
+/// How a selection's edges are traced. Lengths are fractions of the image's width.
+#[derive(Debug, Clone, Copy, Deserialize, TS)]
+#[ts(export, export_to = "../../src/types/generated/")]
+pub struct SelectionEdges {
+    /// How far edges may stray from the masks'.
+    pub deviation: f32,
+    /// Whether holes are kept, rather than filled in.
+    pub holes: bool,
+    /// How far out to grow the selection first - for cutting it out of an
+    /// area, past where the two meet.
+    pub grow: f32,
+}
+
+impl From<SelectionEdges> for EdgeSettings {
+    fn from(edges: SelectionEdges) -> EdgeSettings {
+        EdgeSettings { deviation: edges.deviation.max(0.0), holes: edges.holes, grow: edges.grow.max(0.0) }
+    }
 }
 
 /// What smart select picked out: the edges of an area, in image pixels.
@@ -140,17 +159,15 @@ pub async fn prepare_object_select(app: AppHandle, model: ObjectModel, path: Str
 /// What `pieces` select in the card image at `path`, in turn, found by
 /// `model`: the object at each click, added or cut out. A single piece is what a
 /// click there would select, for showing before it is made - a `preview`,
-/// whose masks are kept apart from the pieces clicked. Edges stray at most
-/// `deviation`, a fraction of the image's width; holes are filled in unless
-/// `holes`.
+/// whose masks are kept apart from the pieces clicked. Its edges are traced
+/// as `edges` says.
 #[tauri::command]
 pub async fn select_object(
     app: AppHandle,
     model: ObjectModel,
     path: String,
     pieces: Vec<ObjectPiece>,
-    deviation: f32,
-    holes: bool,
+    edges: SelectionEdges,
     preview: bool,
 ) -> Result<SmartSelection, String> {
     let folder = models(&app)?;
@@ -163,10 +180,7 @@ pub async fn select_object(
         })
         .collect();
     let model = model.into();
-    off_thread(move || {
-        segment::select_object(&folder, model, &path, &pieces, deviation.max(0.0), holes, preview).map(SmartSelection::from)
-    })
-    .await
+    off_thread(move || segment::select_object(&folder, model, &path, &pieces, edges.into(), preview).map(SmartSelection::from)).await
 }
 
 /// What the magic wand's `clicks` select in the card image at `path`, in
@@ -178,12 +192,11 @@ pub async fn select_colour(
     clicks: Vec<WandClick>,
     tolerance: f32,
     contiguous: bool,
-    deviation: f32,
-    holes: bool,
+    edges: SelectionEdges,
 ) -> Result<SmartSelection, String> {
     off_thread(move || {
         let seeds: Vec<Seed> = clicks.iter().map(|c| Seed { x: c.x, y: c.y, subtract: c.subtract }).collect();
-        segment::select_colour(&path, &seeds, tolerance, contiguous, deviation.max(0.0), holes).map(SmartSelection::from)
+        segment::select_colour(&path, &seeds, tolerance, contiguous, edges.into()).map(SmartSelection::from)
     })
     .await
 }

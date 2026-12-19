@@ -6,12 +6,13 @@ import {
     ZoomOut,
 } from "lucide-react";
 import { useCardArtStore, type CardArtTool } from "../../stores/cardArtStore";
-import { useSmartSelectStore, type ClickKind } from "../../stores/smartSelectStore";
+import { shownHover, useSmartSelectStore, type ClickKind } from "../../stores/smartSelectStore";
 import { useTextReviewStore } from "../../stores/textReviewStore";
 import { CARD_DIMENSIONS } from "../../types/card";
 import { MTG_CORNER_RADIUS } from "../../utils/pdf/dxfGenerator";
 import { toDisplayUrl } from "../../utils/imageSource";
 import { tracedLines, wordsInRect } from "../../utils/cardArt/cardText";
+import { cutAreas, cutTargets, withCuts } from "../../utils/cardArt/cut";
 import { SmartSelectBar, SmartSelectionLayer } from "./SmartSelect";
 import { TextReviewBar, TextWordsLayer } from "./TextReview";
 import { Tip } from "./Tip";
@@ -703,7 +704,6 @@ export function CardArtCanvas() {
     const smartRings = useSmartSelectStore((s) => s.rings);
     const smartPieces = useSmartSelectStore((s) => s.pieces);
     const smartSeeds = useSmartSelectStore((s) => s.seeds);
-    const smartHover = useSmartSelectStore((s) => s.hover);
     const hoverSmart = useSmartSelectStore((s) => s.hoverAt);
     const openSmart = useSmartSelectStore((s) => s.open);
     const closeSmart = useSmartSelectStore((s) => s.close);
@@ -714,7 +714,9 @@ export function CardArtCanvas() {
     const clearSmart = useSmartSelectStore((s) => s.clear);
     const smartStarted = smartPieces.length > 0 || smartSeeds.length > 0;
     // What a click would do with the keys held now, for the preview's colour.
-    const [smartKind, setSmartKind] = useState<ClickKind>("new");
+    const smartKind = useSmartSelectStore((s) => s.kind);
+    const setSmartKind = useSmartSelectStore((s) => s.setKind);
+    const shownSmartHover = useSmartSelectStore(shownHover);
 
     const imageUrl = useMemo(() => toDisplayUrl(image), [image]);
     const imageFailed = !!imageUrl && failedUrl === imageUrl;
@@ -784,6 +786,29 @@ export function CardArtCanvas() {
         const area: AreaShape = { ...createArea(rings[0], useCardArtStore.getState().shapes), rings };
         commit((list) => [...list, area]);
         select(area.id);
+    };
+
+    // The areas the selection would be cut out of.
+    const smartTargets = useMemo(
+        () => (tool === "smart" ? cutTargets(shapes, selectedIds, smartRings) : []),
+        [tool, shapes, selectedIds, smartRings]
+    );
+
+    /**
+     * Cuts the selection out of the areas under it, as Delete clears a
+     * selection in Photoshop, and selects what is left of them. One undo step.
+     */
+    const cutSmartSelection = async () => {
+        const { shapes: now, selectedIds: chosen } = useCardArtStore.getState();
+        const targets = cutTargets(now, chosen, useSmartSelectStore.getState().rings);
+        if (targets.length === 0) return;
+        const cut = await useSmartSelectStore.getState().cutShape();
+        if (!cut) return;
+        const left = await cutAreas(targets, cut);
+        commit((list) => withCuts(list, left));
+        clearSmart();
+        const kept = useCardArtStore.getState().shapes.filter((shape) => left.has(shape.id));
+        selectShapes(kept.map((shape) => shape.id));
     };
 
     /** Finds the words on the card, to choose which to trace. */
@@ -1027,6 +1052,8 @@ export function CardArtCanvas() {
                 if (!onCanvas) return;
                 event.preventDefault();
                 if (tool === "text") deleteWords();
+                // Delete cuts the selection out of the area under it; Backspace takes back a click.
+                else if (tool === "smart" && key === "Delete") void cutSmartSelection();
                 else if (tool === "smart") undoSmartClick();
                 else if (draftPoints.length > 0) setDraft({ tool, points: draftPoints.slice(0, -1) });
                 else if (tool === "select") deleteSelection();
@@ -1558,7 +1585,7 @@ export function CardArtCanvas() {
                                 rings={smartRings}
                                 pieces={smartPieces}
                                 seeds={smartSeeds}
-                                hover={smartHover}
+                                hover={shownSmartHover}
                                 hoverKind={smartKind}
                                 scale={activeView.scale}
                             />
@@ -1632,7 +1659,14 @@ export function CardArtCanvas() {
                         <Hand className="w-4 h-4" />
                     </ToolButton>
                 </div>
-                {tool === "smart" && <SmartSelectBar onMakeArea={makeSmartArea} onClose={() => setTool("select")} />}
+                {tool === "smart" && (
+                    <SmartSelectBar
+                        onMakeArea={makeSmartArea}
+                        cutFrom={smartTargets.map((area) => area.name)}
+                        onCut={() => void cutSmartSelection()}
+                        onClose={() => setTool("select")}
+                    />
+                )}
                 {tool === "text" && (
                     <TextReviewBar
                         onTrace={() => void traceText()}

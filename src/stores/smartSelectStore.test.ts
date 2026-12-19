@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SmartSelection } from "../types/generated/SmartSelection";
-import { useSmartSelectStore } from "./smartSelectStore";
+import { shownHover, useSmartSelectStore } from "./smartSelectStore";
 
 const invoke = vi.hoisted(() => vi.fn());
 const channels = vi.hoisted(() => [] as { onmessage: (message: unknown) => void }[]);
@@ -73,6 +73,7 @@ describe("smartSelectStore", () => {
             models: { mobileSam: null, sam21Large: null },
             model: null,
             onGpu: null,
+            kind: "new",
         });
     });
 
@@ -99,9 +100,9 @@ describe("smartSelectStore", () => {
         await settle();
 
         const [args] = callsTo("select_object");
-        expect(args).toMatchObject({ model: "sam21Large", path: PATH, holes: true, preview: false });
+        expect(args).toMatchObject({ model: "sam21Large", path: PATH, preview: false, edges: { holes: true, grow: 0 } });
         expect(args.pieces).toEqual([{ point: { x: 0.5, y: 0.5 }, subtract: false, size: null }]);
-        expect(args.deviation).toBeCloseTo(0.15 / 69);
+        expect(args.edges.deviation).toBeCloseTo(0.15 / 69);
         expect(smart().rings).toHaveLength(1);
         expect(smart().rings[0].map((v) => [v.x, v.y])).toEqual([[7, 7], [17, 7], [17, 17], [7, 17]]);
         expect([smart().candidates, smart().chosen]).toEqual([3, 1]);
@@ -161,7 +162,9 @@ describe("smartSelectStore", () => {
         smart().click({ x: 10, y: 10 }, "new");
         expect(smart().pieces[0].size).toBe(1);
 
-        // One larger: the preview is asked for again at that size, which stays.
+        // With Shift held the preview shows; one larger, it is asked for
+        // again at that size, which stays.
+        smart().setKind("add");
         smart().pick(1);
         expect(smart().size).toBe(2);
         await settle();
@@ -171,6 +174,71 @@ describe("smartSelectStore", () => {
         expect(callsTo("select_object").at(-1)!.pieces[0].size).toBe(2);
         smart().autoSize();
         expect(smart().size).toBeNull();
+    });
+
+    it("shows the preview before the first click, and after it only with Shift or Alt held", async () => {
+        await opened();
+        smart().hoverAt({ x: 10, y: 10 });
+        await settle();
+        expect(shownHover(smart())).toMatchObject({ point: { x: 10, y: 10 } });
+        // Alt-clicking nothing does nothing, so shows nothing.
+        smart().setKind("subtract");
+        expect(shownHover(smart())).toBeNull();
+        smart().setKind("new");
+
+        smart().click({ x: 10, y: 10 }, "new");
+        await settle();
+        expect(smart().hover).not.toBeNull();
+        expect(shownHover(smart())).toBeNull();
+        smart().setKind("add");
+        expect(shownHover(smart())).toBe(smart().hover);
+        smart().setKind("subtract");
+        expect(shownHover(smart())).toBe(smart().hover);
+        smart().setKind("new");
+        expect(shownHover(smart())).toBeNull();
+    });
+
+    it("resizes the last piece, not the hidden preview, once something is selected", async () => {
+        await opened();
+        smart().hoverAt({ x: 10, y: 10 });
+        await settle();
+        smart().click({ x: 10, y: 10 }, "new");
+        await settle();
+        smart().hoverAt({ x: 40, y: 40 });
+        await settle();
+        smart().pick(-1);
+        await settle();
+        expect(smart().pieces[0].size).toBe(0);
+        // The selection worked out again, not the preview.
+        expect(callsTo("select_object").at(-1)!.preview).toBe(false);
+    });
+
+    it("grows the selection past the deviation for a cut", async () => {
+        await opened();
+        expect(await smart().cutShape()).toBeNull();
+        smart().click({ x: 31.5, y: 44 }, "new");
+        await settle();
+        const rings = await smart().cutShape();
+        expect(rings).toHaveLength(1);
+        const asked = callsTo("select_object").at(-1)!;
+        expect(asked.edges.grow).toBeCloseTo((0.15 + 0.05) / 69);
+        expect(asked.preview).toBe(false);
+        // The selection itself stays as it was, to cut again or make an area.
+        expect(smart().pieces).toHaveLength(1);
+    });
+
+    it("gives no cut if the selection changes before it is ready", async () => {
+        await opened();
+        smart().click({ x: 10, y: 10 }, "new");
+        await settle();
+        let answer!: (selection: SmartSelection) => void;
+        invoke.mockImplementationOnce(() => new Promise((resolve) => {
+            answer = resolve;
+        }));
+        const cutting = smart().cutShape();
+        smart().click({ x: 20, y: 20 }, "add");
+        answer(SQUARE);
+        expect(await cutting).toBeNull();
     });
 
     it("resizes the last piece clicked when nothing is pointed at", async () => {
@@ -238,7 +306,7 @@ describe("smartSelectStore", () => {
         smart().click({ x: 31.5, y: 44 }, "subtract");
         await settle();
         const args = callsTo("select_colour").at(-1)!;
-        expect(args).toMatchObject({ path: PATH, tolerance: 40, contiguous: false, holes: false });
+        expect(args).toMatchObject({ path: PATH, tolerance: 40, contiguous: false, edges: { holes: false, grow: 0 } });
         expect(args.clicks).toEqual([{ x: 0.5, y: 0.5, subtract: false }, { x: 0.5, y: 0.5, subtract: true }]);
         // Kept for next time.
         expect(localStorage.getItem("proxkit.cardArt.smartSelect.tolerance")).toBe("40");
