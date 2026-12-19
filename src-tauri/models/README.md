@@ -41,3 +41,35 @@ data folder, and run by rten like the text model. See `src/segment/model.rs`.
   0 off, 2 and 3 for a box's corners, -1 for padding; four masks back at the
   size asked for, the first for prompts that pin the object down and the
   other three a small, middle and large reading of a single click.
+
+## SAM 2.1 Large (downloaded, not in this folder)
+
+Object select's detailed model, SAM 2.1 Large, follows fine detail far more
+closely than MobileSAM. At about 910 MB it is downloaded the first time it is
+chosen, into `models/sam2.1-hiera-large` under the app's local data folder.
+It is run by ONNX Runtime (the `ort` crate) with DirectML, on any DirectX 12
+graphics card, and on the processor where DirectML cannot be used. See
+`src/segment/sam2.rs`.
+
+- From Hugging Face's ONNX export for Transformers.js, pinned to revision
+  `f77aa0cb60f91ab60413af243026a393424ab069`:
+  https://huggingface.co/onnx-community/sam2.1-hiera-large-ONNX
+  - `onnx/vision_encoder.onnx`
+    (SHA-256 `ad3a8161c6bd6d8beea811300c60e20d626035feaa3c19622ace27b22e25bec8`)
+  - `onnx/vision_encoder.onnx_data`
+    (SHA-256 `88c501a65b6aaeac99b65a275f3f559727404283930d107d499fda8714ba7e5a`)
+  - `onnx/prompt_encoder_mask_decoder.onnx`
+    (SHA-256 `a21b3b09f6e5f5838d630d92a150914ca58f8f58b603b8f53fc32b03da982203`)
+  - `onnx/prompt_encoder_mask_decoder.onnx_data`
+    (SHA-256 `bfdcd4f7ee04298a82fe1aaf1bd7b8edf544d36901e1a886f01892fb915bd63c`)
+  - Each `.onnx` finds its weights in the `.onnx_data` beside it by name, so
+    the files keep the export's names.
+- Project: https://github.com/facebookresearch/sam2 (Meta).
+- Licence: Apache License 2.0.
+- The encoder takes the image squeezed to 1024 x 1024, as 0 to 1 normalised
+  by ImageNet's mean and spread, channels first - SAM 2's own transforms,
+  which the app matches to a few millionths. The decoder takes points in that
+  square, labelled 1 on and 0 off, and gives three masks at 256 x 256 over the
+  whole image - a small, middle and large reading - with their scores.
+- Checked against Meta's PyTorch code on a card: the same scores, and masks
+  overlapping 99-100% (the rest is JPEG decoders differing by a level).

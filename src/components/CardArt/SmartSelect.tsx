@@ -5,7 +5,7 @@ import {
     MAX_SELECT_DEVIATION, MAX_TOLERANCE, MIN_SELECT_DEVIATION, useSmartSelectStore, type ClickKind, type HoverPreview,
 } from "../../stores/smartSelectStore";
 import { curveData } from "../../utils/cardArt/geometry";
-import type { ObjectPieceOnCard, WandClickOnCard } from "../../utils/cardArt/smartSelect";
+import { OBJECT_MODELS, type ObjectModel, type ObjectPieceOnCard, type WandClickOnCard } from "../../utils/cardArt/smartSelect";
 import type { Vertex } from "../../utils/cardArt/types";
 import { Tip } from "./Tip";
 
@@ -14,17 +14,15 @@ const ON_COLOUR = "#4ade80";
 const OFF_COLOUR = "#f87171";
 /** Screen pixels. */
 const CLICK_RADIUS = 4;
-/** The download, in MB, as the bar tells it. */
-const MODEL_MB = 45;
 
 /** The preview's colour for what a click would do: start again, add, or cut out. */
 const KIND_COLOURS: Record<ClickKind, string> = { new: "#38bdf8", add: ON_COLOUR, subtract: OFF_COLOUR };
 
 /**
  * The selection being made, drawn over the card in card mm: its edges as
- * marching ants, its inside faintly lit, and where each piece was clicked or
- * boxed. Over it, what a click under the pointer would take, in the colour
- * of what the click would do.
+ * marching ants, its inside faintly lit, and where each piece was clicked.
+ * Over it, what a click under the pointer would take, in the colour of what
+ * the click would do.
  */
 export const SmartSelectionLayer = memo(function SmartSelectionLayer({ rings, pieces, seeds, hover, hoverKind, scale }: {
     rings: Vertex[][];
@@ -39,10 +37,9 @@ export const SmartSelectionLayer = memo(function SmartSelectionLayer({ rings, pi
     const preview = hover ? hover.rings.map((ring) => curveData(ring, true)).join("") : "";
     const r = CLICK_RADIUS / scale;
     const clicks = [
-        ...pieces.filter((piece) => piece.corners.length === 1).map((piece) => ({ point: piece.corners[0], on: !piece.subtract })),
+        ...pieces.map((piece) => ({ point: piece.point, on: !piece.subtract })),
         ...seeds.map((seed) => ({ point: seed.point, on: !seed.subtract })),
     ];
-    const boxes = pieces.filter((piece) => piece.corners.length === 2);
     return (
         <g pointerEvents="none" data-testid="smart-selection">
             {d && (
@@ -65,23 +62,6 @@ export const SmartSelectionLayer = memo(function SmartSelectionLayer({ rings, pi
                     vectorEffect="non-scaling-stroke"
                 />
             )}
-            {boxes.map((piece, i) => {
-                const [a, b] = piece.corners;
-                return (
-                    <rect
-                        key={i}
-                        x={Math.min(a.x, b.x)}
-                        y={Math.min(a.y, b.y)}
-                        width={Math.abs(b.x - a.x)}
-                        height={Math.abs(b.y - a.y)}
-                        fill="none"
-                        stroke={piece.subtract ? OFF_COLOUR : ON_COLOUR}
-                        strokeWidth={1}
-                        strokeDasharray="4 3"
-                        vectorEffect="non-scaling-stroke"
-                    />
-                );
-            })}
             {clicks.map((click, i) => (
                 <circle
                     key={i}
@@ -108,7 +88,9 @@ function percent(fraction: number): string {
  */
 export function SmartSelectBar({ onMakeArea, onClose }: { onMakeArea: () => void; onClose: () => void }) {
     const mode = useSmartSelectStore((s) => s.mode);
+    const objectModel = useSmartSelectStore((s) => s.objectModel);
     const model = useSmartSelectStore((s) => s.model);
+    const onGpu = useSmartSelectStore((s) => s.onGpu);
     const downloaded = useSmartSelectStore((s) => s.downloaded);
     const preparing = useSmartSelectStore((s) => s.preparing);
     const busy = useSmartSelectStore((s) => s.busy);
@@ -124,6 +106,7 @@ export function SmartSelectBar({ onMakeArea, onClose }: { onMakeArea: () => void
     const deviation = useSmartSelectStore((s) => s.deviation);
     const fillHoles = useSmartSelectStore((s) => s.fillHoles);
     const setMode = useSmartSelectStore((s) => s.setMode);
+    const setObjectModel = useSmartSelectStore((s) => s.setObjectModel);
     const downloadModel = useSmartSelectStore((s) => s.downloadModel);
     const pick = useSmartSelectStore((s) => s.pick);
     const clear = useSmartSelectStore((s) => s.clear);
@@ -137,9 +120,12 @@ export function SmartSelectBar({ onMakeArea, onClose }: { onMakeArea: () => void
     const candidates = hover ? hover.candidates : lastCandidates;
     const chosen = hover ? hover.chosen : lastChosen;
     const working = busy || (mode === "object" && preparing);
+    const about = OBJECT_MODELS[objectModel];
     const hint = mode === "object"
-        ? "Point at an object to see what a click takes, then click, or drag a box round it. Shift adds, Alt cuts out; [ and ] change the size."
+        ? "Point at an object to see what a click takes, then click. Shift adds, Alt cuts out; [ and ] change the size."
         : "Point at a colour to see what a click takes, then click. Shift adds, Alt cuts out.";
+    // SAM 2.1 without a graphics card reads each card in seconds, not a third of one.
+    const slow = mode === "object" && objectModel === "sam21Large" && onGpu === false;
 
     return (
         <div className="flex flex-col items-start gap-1 p-1 rounded-lg bg-(--bg-surface) border border-(--border) backdrop-blur-md max-w-2xl">
@@ -161,14 +147,39 @@ export function SmartSelectBar({ onMakeArea, onClose }: { onMakeArea: () => void
                     ))}
                 </div>
 
+                {mode === "object" && (
+                    <div className="flex items-center gap-0.5" role="radiogroup" aria-label="Model">
+                        {(Object.keys(OBJECT_MODELS) as ObjectModel[]).map((option) => (
+                            <Tooltip
+                                key={option}
+                                content={<Tip name={OBJECT_MODELS[option].name} note={OBJECT_MODELS[option].note} />}
+                                placement="bottom"
+                                delay={400}
+                            >
+                                <Button
+                                    size="sm"
+                                    radius="sm"
+                                    role="radio"
+                                    aria-checked={objectModel === option}
+                                    variant={objectModel === option ? "flat" : "light"}
+                                    color={objectModel === option ? "primary" : "default"}
+                                    onPress={() => setObjectModel(option)}
+                                >
+                                    {OBJECT_MODELS[option].label}
+                                </Button>
+                            </Tooltip>
+                        ))}
+                    </div>
+                )}
+
                 {mode === "object" && model === "missing" && (
                     <Tooltip
-                        content={<Tip name="Download" note={`Object select finds things with MobileSAM, a ${MODEL_MB} MB model downloaded once and kept.`} />}
+                        content={<Tip name="Download" note={`Object select finds things with ${about.name}, a ${about.mb} MB model downloaded once and kept.`} />}
                         placement="bottom"
                         delay={400}
                     >
                         <Button size="sm" radius="sm" color="primary" variant="flat" startContent={<Download className="w-4 h-4" />} onPress={() => void downloadModel()}>
-                            Download model ({MODEL_MB} MB)
+                            Download {about.name} ({about.mb} MB)
                         </Button>
                     </Tooltip>
                 )}
@@ -289,6 +300,11 @@ export function SmartSelectBar({ onMakeArea, onClose }: { onMakeArea: () => void
             <p className="px-2 pb-1 text-xs opacity-60">
                 {mode === "object" && objectReady && preparing ? "Reading the card. Clicks work once it has." : hint}
             </p>
+            {slow && (
+                <p className="px-2 pb-1 text-xs text-warning">
+                    SAM 2.1 is running on the processor - no graphics card it can use was found - so each card takes several seconds to read.
+                </p>
+            )}
             {error && <p role="alert" className="px-2 pb-1 text-xs text-warning">{error}</p>}
         </div>
     );

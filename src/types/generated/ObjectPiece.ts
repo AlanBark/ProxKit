@@ -2,11 +2,10 @@
 import type { ImagePoint } from "./ImagePoint";
 
 /**
- * A piece of an object selection: the object at a click, or in the box
- * between two corners - as fractions of the image's width and height -
- * added to the selection or cut out of it.
+ * A piece of an object selection: the object at a click - as fractions of
+ * the image's width and height - added to the selection or cut out of it.
  */
-export type ObjectPiece = { corners: Array<ImagePoint>, subtract: boolean, 
+export type ObjectPiece = { point: ImagePoint, subtract: boolean, 
 /**
  * Which of the masks a click could mean, from the smallest; the one the
  * model rates best if none.

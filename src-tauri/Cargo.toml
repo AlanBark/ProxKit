@@ -59,6 +59,13 @@ vector-traits = { version = "0.6", features = ["glam"] }
 sha2 = "0.10"
 contour = "0.13"
 geo-types = "0.7"
+# Object select's detailed model, SAM 2.1 Large, is too big for the processor
+# to read a card quickly, so it runs on ONNX Runtime with DirectML, on any
+# DirectX 12 graphics card, falling back to the processor. ONNX Runtime is
+# linked in statically; DirectML is Windows' own (Windows 10 2004 and later).
+# Pinned: ort's release candidates change their API. rc.13 is ONNX Runtime
+# 1.28, and the last to build with Rust 1.91.
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-native", "api-24", "directml"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros"] }

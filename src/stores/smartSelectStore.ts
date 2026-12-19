@@ -2,7 +2,7 @@ import { create } from "zustand";
 import type { SmartSelection } from "../types/generated/SmartSelection";
 import {
     downloadObjectModel, objectModelReady, prepareObjectSelect, selectColour, selectObject, selectionRings,
-    type ObjectPieceOnCard, type SmartSelectMode, type WandClickOnCard,
+    type ObjectModel, type ObjectPieceOnCard, type SmartSelectMode, type WandClickOnCard,
 } from "../utils/cardArt/smartSelect";
 import type { Point, Vertex } from "../utils/cardArt/types";
 import { keepSetting, savedFlag, savedNumber } from "./savedSettings";
@@ -20,8 +20,11 @@ import { keepSetting, savedFlag, savedNumber } from "./savedSettings";
  * review is - nothing here is part of the project until it is an area.
  */
 
-/** Whether object select's model is here to use. */
+/** Whether an object select model is here to use. */
 export type ModelStatus = "checking" | "missing" | "downloading" | "ready";
+
+/** The finer model: the one to use unless the user picks the quick one. */
+export const DEFAULT_OBJECT_MODEL: ObjectModel = "sam21Large";
 
 /** How a click changes the selection: starts it again, adds to it, or cuts from it. */
 export type ClickKind = "new" | "add" | "subtract";
@@ -49,6 +52,7 @@ export const MIN_SELECT_DEVIATION = 0.01;
 export const MAX_SELECT_DEVIATION = 1;
 
 const MODE_KEY = "proxkit.cardArt.smartSelect.mode";
+const OBJECT_MODEL_KEY = "proxkit.cardArt.smartSelect.objectModel";
 const TOLERANCE_KEY = "proxkit.cardArt.smartSelect.tolerance";
 const CONTIGUOUS_KEY = "proxkit.cardArt.smartSelect.contiguous";
 const DEVIATION_KEY = "proxkit.cardArt.smartSelect.deviation";
@@ -59,10 +63,16 @@ interface SmartSelectState {
     imagePath: string | null;
     bleed: number;
     mode: SmartSelectMode;
-    /** Null until it has been checked. */
+    /** Which model object select finds things with. */
+    objectModel: ObjectModel;
+    /** Each model's status: null until it has been checked. */
+    models: Record<ObjectModel, ModelStatus | null>;
+    /** The status of the model in use - `models[objectModel]`. */
     model: ModelStatus | null;
-    /** How much of the model has downloaded, from 0 to 1. */
+    /** How much of the model downloading has downloaded, from 0 to 1. */
     downloaded: number;
+    /** Whether the model in use runs on the graphics card; null until it has read the card. */
+    onGpu: boolean | null;
     /** The model reading the card - a few seconds the first time. */
     preparing: boolean;
     /** The selection being worked out. */
@@ -98,12 +108,13 @@ interface SmartSelectState {
     open: (imagePath: string, bleed: number) => void;
     close: () => void;
     setMode: (mode: SmartSelectMode) => void;
+    /** Finds things with `model` from now on, working the selection out again with it. */
+    setObjectModel: (model: ObjectModel) => void;
+    /** Downloads the model in use. */
     downloadModel: () => Promise<void>;
     /** Shows what a click at `point` would take; null when the pointer leaves. */
     hoverAt: (point: Point | null) => void;
     click: (point: Point, kind: ClickKind) => void;
-    /** Object select: the object in the box between two corners. */
-    box: (a: Point, b: Point, kind: ClickKind) => void;
     /** Takes back the last piece. */
     undoClick: () => void;
     /** A smaller or larger reading of what is pointed at - or, with nothing pointed at, of the last piece. */
@@ -142,6 +153,15 @@ function savedMode(): SmartSelectMode {
     }
 }
 
+function savedObjectModel(): ObjectModel {
+    try {
+        const saved = localStorage.getItem(OBJECT_MODEL_KEY);
+        return saved === "mobileSam" || saved === "sam21Large" ? saved : DEFAULT_OBJECT_MODEL;
+    } catch {
+        return DEFAULT_OBJECT_MODEL;
+    }
+}
+
 /** Counts selection requests, so a result arriving after a newer one, or after the tool closed, is dropped. */
 let run = 0;
 /** The same for hover previews, which are asked for apart from the selection. */
@@ -149,9 +169,17 @@ let hoverRun = 0;
 /** A hover preview being worked out, and the point to show next when it is. */
 let hoverBusy = false;
 let hoverWanted: Point | null = null;
+/** The same for getting a model ready, which switching model starts again. */
+let prepareRun = 0;
 
 export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
     const edges = () => ({ deviation: get().deviation, holes: !get().fillHoles });
+
+    /** Sets `which` model's status - and the status in use, if it is the model in use. */
+    const setStatus = (which: ObjectModel, status: ModelStatus) => {
+        const models = { ...get().models, [which]: status };
+        set(get().objectModel === which ? { models, model: status } : { models });
+    };
 
     /** Works the selection out again from the pieces and settings. */
     const refresh = async () => {
@@ -166,7 +194,7 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
         set({ busy: true, error: null });
         try {
             const selection = mode === "object"
-                ? await selectObject(imagePath, bleed, state.pieces, edges())
+                ? await selectObject(state.objectModel, imagePath, bleed, state.pieces, edges())
                 : await selectColour(imagePath, bleed, state.seeds, state.tolerance, state.contiguous, edges());
             if (mine !== run) return;
             set({
@@ -193,7 +221,7 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
         const mine = hoverRun;
         try {
             const preview: SmartSelection = mode === "object"
-                ? await selectObject(imagePath, bleed, [{ corners: [point], subtract: false, size: state.size }], edges(), true)
+                ? await selectObject(state.objectModel, imagePath, bleed, [{ point, subtract: false, size: state.size }], edges(), true)
                 : await selectColour(imagePath, bleed, [{ point, subtract: false }], state.tolerance, state.contiguous, edges());
             if (mine === hoverRun) {
                 set({
@@ -227,27 +255,34 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
         set({ hover: null });
     };
 
-    /** Has the model read the card, ready for clicks. */
+    /** Has the model in use read the card, ready for clicks. */
     const prepare = async () => {
-        const { imagePath, model } = get();
+        const { imagePath, model, objectModel } = get();
         if (!imagePath || model !== "ready") return;
-        set({ preparing: true });
+        const mine = ++prepareRun;
+        set({ preparing: true, onGpu: null });
         try {
-            await prepareObjectSelect(imagePath);
-            if (get().imagePath === imagePath) set({ preparing: false });
+            const onGpu = await prepareObjectSelect(objectModel, imagePath);
+            if (mine === prepareRun) set({ preparing: false, onGpu });
         } catch (error) {
-            if (get().imagePath === imagePath) set({ preparing: false, error: message(error) });
+            if (mine === prepareRun) set({ preparing: false, error: message(error) });
         }
     };
 
+    /** Finds out whether the model in use is downloaded, and if so has it read the card. */
     const checkModel = async () => {
-        set({ model: "checking" });
+        const which = get().objectModel;
+        setStatus(which, "checking");
         try {
-            const ready = await objectModelReady();
-            set({ model: ready ? "ready" : "missing" });
-            if (ready && get().mode === "object") void prepare();
+            const ready = await objectModelReady(which);
+            setStatus(which, ready ? "ready" : "missing");
+            if (ready && get().objectModel === which && get().mode === "object") {
+                void prepare();
+                void refresh();
+            }
         } catch (error) {
-            set({ model: "missing", error: message(error) });
+            setStatus(which, "missing");
+            set({ error: message(error) });
         }
     };
 
@@ -264,8 +299,11 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
         imagePath: null,
         bleed: 0,
         mode: savedMode(),
+        objectModel: savedObjectModel(),
+        models: { mobileSam: null, sam21Large: null },
         model: null,
         downloaded: 0,
+        onGpu: null,
         preparing: false,
         ...empty,
         size: null,
@@ -279,14 +317,16 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
             const state = get();
             if (state.imagePath === imagePath && state.bleed === bleed) return;
             run++;
+            prepareRun++;
             dropHover();
-            set({ ...empty, imagePath, bleed, preparing: false });
+            set({ ...empty, imagePath, bleed, preparing: false, onGpu: null });
             if (state.model === null || state.model === "checking") void checkModel();
             else if (state.mode === "object") void prepare();
         },
 
         close: () => {
             run++;
+            prepareRun++;
             dropHover();
             set({ ...empty, imagePath: null, preparing: false, size: null });
         },
@@ -300,16 +340,47 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
             if (mode === "object") void prepare();
         },
 
+        setObjectModel: (objectModel) => {
+            const state = get();
+            if (objectModel === state.objectModel) return;
+            keepSetting(OBJECT_MODEL_KEY, objectModel);
+            run++;
+            prepareRun++;
+            dropHover();
+            // The clicks stay, for the new model to find their objects again;
+            // the size is the old model's reading of them.
+            set({
+                objectModel,
+                model: state.models[objectModel],
+                size: null,
+                pieces: state.pieces.map((piece) => ({ ...piece, size: null })),
+                onGpu: null,
+                preparing: false,
+                error: null,
+            });
+            if (!state.imagePath) return;
+            const status = state.models[objectModel];
+            if (status === null) void checkModel();
+            else if (status === "ready" && state.mode === "object") void prepare();
+            // Shows nothing until the model is here.
+            void refresh();
+        },
+
         downloadModel: async () => {
-            if (get().model === "downloading") return;
-            set({ model: "downloading", downloaded: 0, error: null });
+            const which = get().objectModel;
+            // One download at a time.
+            if (Object.values(get().models).includes("downloading")) return;
+            setStatus(which, "downloading");
+            set({ downloaded: 0, error: null });
             try {
-                await downloadObjectModel((fraction) => set({ downloaded: fraction }));
-                set({ model: "ready" });
+                await downloadObjectModel(which, (fraction) => set({ downloaded: fraction }));
+                setStatus(which, "ready");
+                if (get().objectModel !== which) return;
                 await prepare();
                 await refresh();
             } catch (error) {
-                set({ model: "missing", error: message(error) });
+                setStatus(which, "missing");
+                set({ error: message(error) });
             }
         },
 
@@ -327,18 +398,12 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
             if (state.mode === "object") {
                 // Takes what the preview showed: the size it was at.
                 const size = state.size ?? state.hover?.chosen ?? null;
-                if (!addPiece({ corners: [point], subtract: kind === "subtract", size }, kind)) return;
+                if (!addPiece({ point, subtract: kind === "subtract", size }, kind)) return;
             } else {
                 if (kind === "subtract" && state.seeds.length === 0) return;
                 const seed = { point, subtract: kind === "subtract" };
                 set({ seeds: kind === "new" ? [seed] : [...state.seeds, seed] });
             }
-            void refresh();
-        },
-
-        box: (a, b, kind) => {
-            if (get().mode !== "object") return;
-            if (!addPiece({ corners: [a, b], subtract: kind === "subtract", size: null }, kind)) return;
             void refresh();
         },
 
@@ -366,9 +431,9 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
                 rehover();
                 return;
             }
-            // Nothing pointed at: the last piece clicked, if it was a click.
+            // Nothing pointed at: the last piece clicked.
             const last = state.pieces[state.pieces.length - 1];
-            if (!last || last.corners.length !== 1 || state.candidates < 2) return;
+            if (!last || state.candidates < 2) return;
             const size = Math.min(state.candidates - 1, Math.max(0, state.chosen + step));
             if (size === state.chosen) return;
             set({ size, pieces: [...state.pieces.slice(0, -1), { ...last, size }] });

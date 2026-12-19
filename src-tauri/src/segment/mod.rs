@@ -1,7 +1,8 @@
 //! Card Art's smart select: picking out part of the card image as an area.
 //!
-//! - Object select: Segment Anything, as MobileSAM (`sam`), finds the object
-//!   clicked, or in a box. Its model is downloaded on first use (`model`).
+//! - Object select: Segment Anything finds the object clicked - as MobileSAM
+//!   (`sam`), quick on the processor, or SAM 2.1 Large (`sam2`), far finer,
+//!   on the graphics card. Each model is downloaded on first use (`model`).
 //! - Magic wand: the pixels near the clicked colour (`wand`).
 //!
 //! As in Photoshop, a selection is built from pieces: each click finds its
@@ -14,12 +15,14 @@
 //! side - about a tenth of a millimetre a pixel on a card - which is kept
 //! between clicks, as is the encoder's reading of it and the masks found for
 //! each click: reading the image takes a third of a second, a new click a few
-//! hundredths.
+//! hundredths. SAM 2.1's masks are no finer a grid than MobileSAM's, but
+//! follow the art far more closely.
 
 mod combine;
 mod model;
 mod outline;
 mod sam;
+mod sam2;
 mod wand;
 
 use std::path::Path;
@@ -31,7 +34,7 @@ use rten_tensor::Tensor;
 use crate::card_text::StrokePoint;
 use crate::utils::image_file::open_image;
 
-pub use model::{download as download_model, folder as model_folder, is_ready as model_ready};
+pub use model::{models_folder, ObjectModel};
 pub use wand::Seed;
 
 use outline::{outline, soften, OutlineSettings};
@@ -84,26 +87,100 @@ fn working(path: &str) -> Result<(ImageKey, Arc<Working>), String> {
     Ok((key, working))
 }
 
-/// The encoder's reading of the last image object select was used on.
-fn embedding(sam: &model::Sam, key: &ImageKey, working: &Working) -> Result<Arc<Tensor<f32>>, String> {
-    static KEPT: Mutex<Option<(ImageKey, Arc<Tensor<f32>>)>> = Mutex::new(None);
-    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((at, embedding)) = kept.as_ref() {
-        if at == key {
-            return Ok(embedding.clone());
-        }
-    }
-    let embedding = Arc::new(sam::embed(sam, working)?);
-    *kept = Some((key.clone(), embedding.clone()));
-    Ok(embedding)
+/// Whether `model` has been downloaded into `models`.
+pub fn model_ready(models: &Path, model: ObjectModel) -> bool {
+    let files = model.files();
+    files.is_ready(&files.folder(models))
 }
 
-/// Gets object select ready for the image at `path`: loads the model from
-/// `models` and reads the image, so the first click is quick.
-pub fn prepare(models: &Path, path: &str) -> Result<(), String> {
-    let sam = model::load(models)?;
+/// Downloads whatever of `model` is not in `models` yet, calling `progress`
+/// with the bytes there so far and the bytes all told as it goes.
+pub async fn download_model(models: &Path, model: ObjectModel, progress: impl FnMut(u64, u64)) -> Result<(), String> {
+    let files = model.files();
+    model::download(files, &files.folder(models), progress).await
+}
+
+/// An object select model, loaded.
+#[derive(Clone)]
+enum Finder {
+    Mobile(Arc<model::Sam>),
+    Sam2(Arc<sam2::Sam2>),
+}
+
+impl Finder {
+    fn load(models: &Path, model: ObjectModel) -> Result<Finder, String> {
+        let folder = model.files().folder(models);
+        Ok(match model {
+            ObjectModel::MobileSam => Finder::Mobile(model::load(&folder)?),
+            ObjectModel::Sam21Large => Finder::Sam2(sam2::load(&folder)?),
+        })
+    }
+
+    fn model(&self) -> ObjectModel {
+        match self {
+            Finder::Mobile(_) => ObjectModel::MobileSam,
+            Finder::Sam2(_) => ObjectModel::Sam21Large,
+        }
+    }
+
+    /// What the model makes of the image at `path`, whose working image is `working`.
+    fn read(&self, path: &str, working: &Working) -> Result<Reading, String> {
+        Ok(match self {
+            Finder::Mobile(sam) => Reading::Mobile(sam::embed(sam, working)?),
+            // Read from the image at its own size, as SAM 2 reads it.
+            Finder::Sam2(sam2) => Reading::Sam2(sam2::embed(sam2, &open_image(path)?)?),
+        })
+    }
+
+    /// The masks a click at `click`, a fraction of the image's width and
+    /// height, could mean, smallest first.
+    fn candidates(&self, reading: &Reading, working: &Working, click: [f32; 2]) -> Result<Vec<Candidate>, String> {
+        match (self, reading) {
+            (Finder::Mobile(sam), Reading::Mobile(embedding)) => {
+                sam::candidates(sam, embedding, working, &Prompt { points: vec![(working.at(click), true)], rect: None })
+            }
+            (Finder::Sam2(sam2), Reading::Sam2(features)) => sam2::candidates(sam2, features, working, click),
+            _ => Err("Object select read the card with another model.".into()),
+        }
+    }
+}
+
+/// What a model's encoder makes of an image, for its decoder to work against.
+enum Reading {
+    Mobile(Tensor<f32>),
+    Sam2(sam2::Features),
+}
+
+/// Each model's reading of the last image it was used on.
+fn reading(finder: &Finder, key: &ImageKey, path: &str, working: &Working) -> Result<Arc<Reading>, String> {
+    static KEPT: Mutex<Vec<(ObjectModel, ImageKey, Arc<Reading>)>> = Mutex::new(Vec::new());
+    let model = finder.model();
+    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, _, reading)) = kept.iter().find(|(m, at, _)| *m == model && at == key) {
+        return Ok(reading.clone());
+    }
+    let reading = Arc::new(finder.read(path, working)?);
+    kept.retain(|(m, _, _)| *m != model);
+    kept.push((model, key.clone(), reading.clone()));
+    Ok(reading)
+}
+
+/// Gets object select ready for the image at `path`: loads `model` from
+/// `models` and reads the image, so the first click is quick. Whether the
+/// model runs on the graphics card.
+pub fn prepare(models: &Path, model: ObjectModel, path: &str) -> Result<bool, String> {
+    let finder = Finder::load(models, model)?;
     let (key, working) = working(path)?;
-    embedding(&sam, &key, &working).map(|_| ())
+    let reading = reading(&finder, &key, path, &working)?;
+    match &finder {
+        Finder::Mobile(_) => Ok(false),
+        Finder::Sam2(sam2) => {
+            // The graphics card's first click sets it up, which takes half a
+            // second: done now, not on the first click.
+            finder.candidates(&reading, &working, [0.5, 0.5])?;
+            Ok(sam2.on_gpu)
+        }
+    }
 }
 
 /// `rings`, in working pixels, as the original image's.
@@ -134,29 +211,31 @@ impl Working {
     }
 }
 
-/// A piece of an object selection: the object at a click, or in a box,
-/// added to the selection or cut out of it.
+/// A piece of an object selection: the object at a click, added to the
+/// selection or cut out of it.
 #[derive(Clone, Debug)]
 pub struct ObjectPiece {
-    /// One corner for a click, two for a box, as fractions of the image's
-    /// width and height.
-    pub corners: Vec<[f32; 2]>,
+    /// Where, as fractions of the image's width and height.
+    pub point: [f32; 2],
     pub subtract: bool,
     /// Which of the masks a click could mean, from the smallest; the one the
     /// model rates best if not given.
     pub size: Option<usize>,
 }
 
-/// A click or box, to the micron of a card, for telling it was asked before.
-type PieceKey = Vec<[i64; 2]>;
+/// A click, to the micron of a card, for telling it was asked before.
+type PieceKey = [i64; 2];
 
-/// Pieces whose masks are kept, for the image they were found in, and
+/// Pieces whose masks are kept, for the model and image they were found by, and
 /// previews: the points the pointer has been over, kept apart so that moving
 /// it about never pushes out the pieces clicked.
 const KEPT_PIECES: usize = 48;
 const KEPT_PREVIEWS: usize = 8;
 
 type Kept = Vec<(PieceKey, Arc<Vec<Candidate>>)>;
+
+/// The model and image pieces were found by.
+type FoundBy = (ObjectModel, ImageKey);
 
 /// The entry for `key` in `kept`, made the most recently used.
 fn take_from(kept: &mut Kept, key: &PieceKey) -> Option<(PieceKey, Arc<Vec<Candidate>>)> {
@@ -172,23 +251,24 @@ fn keep(kept: &mut Kept, entry: (PieceKey, Arc<Vec<Candidate>>), most: usize) {
     }
 }
 
-/// The masks for a click or box, found once and kept: the selection is put
+/// The masks for a click, found once and kept: the selection is put
 /// together again on every click, from every piece of it. A click on a point
 /// just previewed takes the preview's masks.
 fn piece_candidates(
-    sam: &model::Sam,
+    finder: &Finder,
     key: &ImageKey,
     working: &Working,
-    embedding: &Tensor<f32>,
-    corners: &[[f32; 2]],
+    reading: &Reading,
+    point: [f32; 2],
     preview: bool,
 ) -> Result<Arc<Vec<Candidate>>, String> {
-    static KEPT: Mutex<Option<(ImageKey, Kept, Kept)>> = Mutex::new(None);
-    let piece_key: PieceKey = corners.iter().map(|c| c.map(|v| (v * 1e6).round() as i64)).collect();
+    static KEPT: Mutex<Option<(FoundBy, Kept, Kept)>> = Mutex::new(None);
+    let piece_key: PieceKey = point.map(|v| (v * 1e6).round() as i64);
+    let found_by: FoundBy = (finder.model(), key.clone());
     {
         let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((at, pieces, previews)) = kept.as_mut() {
-            if at == key {
+            if *at == found_by {
                 if let Some(entry) = take_from(pieces, &piece_key) {
                     let candidates = entry.1.clone();
                     pieces.push(entry);
@@ -206,15 +286,10 @@ fn piece_candidates(
             }
         }
     }
-    let prompt = match corners {
-        [click] => Prompt { points: vec![(working.at(*click), true)], rect: None },
-        [a, b] => Prompt { points: Vec::new(), rect: Some([working.at(*a), working.at(*b)]) },
-        _ => return Err(format!("A piece is a click or a box, not {} corners.", corners.len())),
-    };
-    let candidates = Arc::new(sam::candidates(sam, embedding, working, &prompt)?);
+    let candidates = Arc::new(finder.candidates(reading, working, point)?);
     let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if kept.as_ref().map_or(true, |(at, _, _)| at != key) {
-        *kept = Some((key.clone(), Vec::new(), Vec::new()));
+    if kept.as_ref().map_or(true, |(at, _, _)| *at != found_by) {
+        *kept = Some((found_by, Vec::new(), Vec::new()));
     }
     let (_, pieces, previews) = kept.as_mut().unwrap();
     if preview {
@@ -240,7 +315,7 @@ fn edges(mut field: Vec<f32>, working: &Working, deviation: f32, holes: bool) ->
     Ok(to_image(outline(&field, width, height, 0.0, &settings)?, working))
 }
 
-/// The selection `pieces` make, in turn: each added or cut out. Edges stray
+/// The selection `pieces` make, in turn, found by `model`: each added or cut out. Edges stray
 /// at most `deviation` from the masks'; holes are left out unless `holes`.
 /// The selection's `candidates` and `chosen` are the last piece's.
 ///
@@ -251,20 +326,21 @@ fn edges(mut field: Vec<f32>, working: &Working, deviation: f32, holes: bool) ->
 /// a `preview`, kept apart from the pieces clicked.
 pub fn select_object(
     models: &Path,
+    model: ObjectModel,
     path: &str,
     pieces: &[ObjectPiece],
     deviation: f32,
     holes: bool,
     preview: bool,
 ) -> Result<Selection, String> {
-    let sam = model::load(models)?;
+    let finder = Finder::load(models, model)?;
     let (key, working) = working(path)?;
-    let embedding = embedding(&sam, &key, &working)?;
+    let reading = reading(&finder, &key, path, &working)?;
     let (width, height) = working.size();
     let mut selection = nothing(width, height);
     let (mut candidates, mut chosen) = (0, 0);
     for piece in pieces {
-        let offered = piece_candidates(&sam, &key, &working, &embedding, &piece.corners, preview)?;
+        let offered = piece_candidates(&finder, &key, &working, &reading, piece.point, preview)?;
         let best = offered.iter().enumerate().max_by(|a, b| a.1.score.total_cmp(&b.1.score)).map(|(i, _)| i);
         let Some(pick) = piece.size.filter(|&i| i < offered.len()).or(best) else { continue };
         let field = offered[pick].field(&working);
@@ -416,7 +492,8 @@ mod tests {
     /// Checks object select on a sample card, drawing what it found.
     ///
     /// ```text
-    /// PROXKIT_SAM_MODELS     a folder with image_encoder.onnx and mask_decoder.onnx
+    /// PROXKIT_SAM_MODELS     the models folder: mobilesam, sam2.1-hiera-large or both, as the app keeps them
+    /// PROXKIT_SAM_MODEL      sam2 for SAM 2.1 Large; MobileSAM if not given
     /// PROXKIT_SAM_CARD       a card image
     /// PROXKIT_SAM_POINTS     clicks in the image's pixels, x,y;x,y;... - each its own selection
     /// PROXKIT_SAM_JOIN       optional clicks, x,y or x,y,size;..., added together into one selection
@@ -439,9 +516,13 @@ mod tests {
         };
         let models = Path::new(&models);
         let out = Path::new(&out);
+        let model = match std::env::var("PROXKIT_SAM_MODEL").as_deref() {
+            Ok("sam2") => ObjectModel::Sam21Large,
+            _ => ObjectModel::MobileSam,
+        };
         let started = std::time::Instant::now();
-        prepare(models, &card).unwrap();
-        println!("prepared in {:?}", started.elapsed());
+        let gpu = prepare(models, model, &card).unwrap();
+        println!("{model:?} prepared in {:?}, on the {}", started.elapsed(), if gpu { "graphics card" } else { "processor" });
         let image = open_image(&card).unwrap();
         let (w, h) = (image.width() as f32, image.height() as f32);
         let deviation = std::env::var("PROXKIT_SAM_DEVIATION").ok().and_then(|d| d.parse::<f32>().ok()).unwrap_or(2.0) / w;
@@ -454,13 +535,13 @@ mod tests {
                 })
                 .collect()
         };
-        let piece = |click: [f32; 2], size: Option<usize>| ObjectPiece { corners: vec![[click[0] / w, click[1] / h]], subtract: false, size };
+        let piece = |click: [f32; 2], size: Option<usize>| ObjectPiece { point: [click[0] / w, click[1] / h], subtract: false, size };
 
-        // Scaling masks up here gives what the model's own export gives.
-        {
-            let sam = model::load(models).unwrap();
-            let (key, working) = working(&card).unwrap();
-            let embedding = embedding(&sam, &key, &working).unwrap();
+        // Scaling masks up here gives what MobileSAM's own export gives.
+        if model == ObjectModel::MobileSam {
+            let sam = model::load(&model.files().folder(models)).unwrap();
+            let (_, working) = working(&card).unwrap();
+            let embedding = sam::embed(&sam, &working).unwrap();
             let prompt = Prompt { points: Vec::new(), rect: Some([[100.0, 100.0], [400.0, 500.0]]) };
             let ours = sam::candidates(&sam, &embedding, &working, &prompt).unwrap()[0].field(&working);
             let theirs = sam::model_masks(&sam, &embedding, &working, &prompt)[0].clone();
@@ -470,10 +551,18 @@ mod tests {
 
         for (n, click) in clicks(&points).into_iter().enumerate() {
             let started = std::time::Instant::now();
-            let first = select_object(models, &card, &[piece(click, None)], deviation, true, false).unwrap();
+            let first = select_object(models, model, &card, &[piece(click, None)], deviation, true, false).unwrap();
             println!("click {n}: {} masks, chose {}, in {:?}", first.candidates, first.chosen, started.elapsed());
+            {
+                let finder = Finder::load(models, model).unwrap();
+                let (key, working) = working(&card).unwrap();
+                let reading = reading(&finder, &key, &card, &working).unwrap();
+                let offered = piece_candidates(&finder, &key, &working, &reading, [click[0] / w, click[1] / h], false).unwrap();
+                let scores: Vec<String> = offered.iter().map(|c| format!("{:.3}", c.score)).collect();
+                println!("  scores, smallest first: {}", scores.join(", "));
+            }
             for choice in 0..first.candidates {
-                let selection = select_object(models, &card, &[piece(click, Some(choice))], deviation, true, false).unwrap();
+                let selection = select_object(models, model, &card, &[piece(click, Some(choice))], deviation, true, false).unwrap();
                 let anchors: usize = selection.rings.iter().map(Vec::len).sum();
                 println!("  mask {choice}: {} rings, {anchors} anchors", selection.rings.len());
                 draw(&image, &selection, &[click], &out.join(format!("click{n}_mask{choice}.png")));
@@ -492,18 +581,18 @@ mod tests {
             let join: Vec<[f32; 2]> = parsed.iter().map(|(c, _)| *c).collect();
             let pieces: Vec<ObjectPiece> = parsed.iter().map(|&(c, size)| piece(c, size)).collect();
             let started = std::time::Instant::now();
-            let joined = select_object(models, &card, &pieces, deviation, true, false).unwrap();
+            let joined = select_object(models, model, &card, &pieces, deviation, true, false).unwrap();
             println!("joined {} clicks: {} rings, in {:?}", join.len(), joined.rings.len(), started.elapsed());
             draw(&image, &joined, &join, &out.join("joined.png"));
 
             // The same pieces simply laid together, for the cracks the join closes.
-            let sam = model::load(models).unwrap();
+            let finder = Finder::load(models, model).unwrap();
             let (key, working) = working(&card).unwrap();
-            let embedding = embedding(&sam, &key, &working).unwrap();
+            let reading = reading(&finder, &key, &card, &working).unwrap();
             let (ww, wh) = working.size();
             let mut laid = nothing(ww, wh);
             for p in &pieces {
-                let offered = piece_candidates(&sam, &key, &working, &embedding, &p.corners, false).unwrap();
+                let offered = piece_candidates(&finder, &key, &working, &reading, p.point, false).unwrap();
                 let best = offered.iter().enumerate().max_by(|a, b| a.1.score.total_cmp(&b.1.score)).unwrap().0;
                 let pick = p.size.filter(|&i| i < offered.len()).unwrap_or(best);
                 for (s, f) in laid.iter_mut().zip(offered[pick].field(&working)) {

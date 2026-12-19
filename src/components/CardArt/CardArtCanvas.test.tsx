@@ -675,9 +675,15 @@ describe("CardArtCanvas", () => {
             localStorage.clear();
             useSmartSelectStore.getState().close();
             useSmartSelectStore.getState().setMode("object");
-            useSmartSelectStore.setState({ model: null });
+            useSmartSelectStore.setState({
+                objectModel: "sam21Large",
+                models: { mobileSam: null, sam21Large: null },
+                model: null,
+                onGpu: null,
+            });
             invoke.mockImplementation(async (command: string) => {
                 if (command === "object_model_ready") return true;
+                if (command === "prepare_object_select") return true;
                 if (command === "select_object" || command === "select_colour") return SQUARE;
                 return undefined;
             });
@@ -693,11 +699,11 @@ describe("CardArtCanvas", () => {
             const { svg, click } = setup();
             fireEvent.keyDown(svg, { key: "w" });
             expect(store().tool).toBe("smart");
-            await waitFor(() => expect(callsTo("prepare_object_select")).toEqual([{ path: PATH }]));
+            await waitFor(() => expect(callsTo("prepare_object_select")).toEqual([{ model: "sam21Large", path: PATH }]));
 
             click(31.5, 44);
             await waitFor(() => expect(selection(svg)).not.toBeNull());
-            expect(callsTo("select_object")[0].pieces).toEqual([{ corners: [{ x: 0.5, y: 0.5 }], subtract: false, size: null }]);
+            expect(callsTo("select_object")[0].pieces).toEqual([{ point: { x: 0.5, y: 0.5 }, subtract: false, size: null }]);
             click(10, 44, { shiftKey: true });
             await waitFor(() => expect(callsTo("select_object")).toHaveLength(2));
             expect(callsTo("select_object")[1].pieces.map((p: { subtract: boolean }) => p.subtract)).toEqual([false, false]);
@@ -717,7 +723,7 @@ describe("CardArtCanvas", () => {
             expect(store().shapes).toEqual([]);
         });
 
-        it("selects in a box dragged round the object", async () => {
+        it("takes no box: a press dragged away is no click", async () => {
             act(() => store().setImage({ kind: "path", path: PATH }));
             const { svg, at } = setup();
             useTool("smart");
@@ -726,11 +732,34 @@ describe("CardArtCanvas", () => {
             fireEvent.pointerMove(svg, { ...at(30, 40), pointerId: 1 });
             fireEvent.pointerMove(svg, { ...at(66, 91), pointerId: 1 });
             fireEvent.pointerUp(svg, { ...at(66, 91), button: 0, pointerId: 1 });
-            await waitFor(() => expect(callsTo("select_object").some((args) => args.pieces[0].corners.length === 2)).toBe(true));
-            const boxed = callsTo("select_object").find((args) => args.pieces[0].corners.length === 2)!;
-            expect(boxed.pieces).toHaveLength(1);
-            expect(boxed.pieces[0].corners[0].x).toBeCloseTo(0);
-            expect(boxed.pieces[0].corners[1].y).toBeCloseTo(1);
+            await act(async () => {});
+            expect(useSmartSelectStore.getState().pieces).toEqual([]);
+            expect(callsTo("select_object").filter((args) => !args.preview)).toEqual([]);
+            expect(svg.querySelector("[data-testid='smart-selection'] rect")).toBeNull();
+        });
+
+        it("switches between the detailed and the fast model", async () => {
+            act(() => store().setImage({ kind: "path", path: PATH }));
+            setup();
+            useTool("smart");
+            await waitFor(() => expect(callsTo("prepare_object_select")).toHaveLength(1));
+            expect(screen.getByRole("radio", { name: "Detailed" }).getAttribute("aria-checked")).toBe("true");
+
+            fireEvent.click(screen.getByRole("radio", { name: "Fast" }));
+            expect(useSmartSelectStore.getState().objectModel).toBe("mobileSam");
+            await waitFor(() => expect(callsTo("prepare_object_select").at(-1)).toEqual({ model: "mobileSam", path: PATH }));
+        });
+
+        it("warns when the detailed model has to run on the processor", async () => {
+            invoke.mockImplementation(async (command: string) => {
+                if (command === "object_model_ready") return true;
+                if (command === "prepare_object_select") return false;
+                return SQUARE;
+            });
+            act(() => store().setImage({ kind: "path", path: PATH }));
+            setup();
+            useTool("smart");
+            await waitFor(() => expect(screen.getByText(/running on the processor/)).toBeTruthy());
         });
 
         it("shows what a click under the pointer would take, in the colour of what the click would do", async () => {
@@ -742,7 +771,7 @@ describe("CardArtCanvas", () => {
 
             fireEvent.pointerMove(svg, { ...at(31.5, 44), pointerId: 1 });
             await waitFor(() => expect(preview()).not.toBeNull());
-            expect(callsTo("select_object")[0].pieces).toEqual([{ corners: [{ x: 0.5, y: 0.5 }], subtract: false, size: null }]);
+            expect(callsTo("select_object")[0].pieces).toEqual([{ point: { x: 0.5, y: 0.5 }, subtract: false, size: null }]);
             // Nothing is selected until it is clicked.
             expect(useSmartSelectStore.getState().pieces).toEqual([]);
             const plain = preview()!.getAttribute("stroke");

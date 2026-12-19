@@ -34,12 +34,12 @@ const SQUARE: SmartSelection = {
     chosen: 1,
 };
 
-/** Answers each command as a running app would, with the model downloaded or not. */
-function backend({ ready = true, selection = SQUARE }: { ready?: boolean; selection?: SmartSelection } = {}) {
+/** Answers each command as a running app would, with the models downloaded or not, on the graphics card or not. */
+function backend({ ready = true, selection = SQUARE, onGpu = true }: { ready?: boolean; selection?: SmartSelection; onGpu?: boolean } = {}) {
     invoke.mockImplementation(async (command: string) => {
         switch (command) {
             case "object_model_ready": return ready;
-            case "prepare_object_select": return undefined;
+            case "prepare_object_select": return onGpu;
             case "select_object":
             case "select_colour": return selection;
             case "download_object_model": return undefined;
@@ -68,14 +68,28 @@ describe("smartSelectStore", () => {
         localStorage.clear();
         smart().close();
         smart().setMode("object");
-        useSmartSelectStore.setState({ model: null });
+        useSmartSelectStore.setState({
+            objectModel: "sam21Large",
+            models: { mobileSam: null, sam21Large: null },
+            model: null,
+            onGpu: null,
+        });
     });
 
     it("checks for the model when opened, and has it read the card", async () => {
         await opened();
         expect(smart().model).toBe("ready");
-        expect(callsTo("prepare_object_select")).toEqual([{ path: PATH }]);
+        expect(callsTo("object_model_ready")).toEqual([{ model: "sam21Large" }]);
+        expect(callsTo("prepare_object_select")).toEqual([{ model: "sam21Large", path: PATH }]);
         expect(smart().preparing).toBe(false);
+        expect(smart().onGpu).toBe(true);
+    });
+
+    it("says when the model has to run on the processor", async () => {
+        backend({ onGpu: false });
+        smart().open(PATH, BLEED);
+        await settle();
+        expect(smart().onGpu).toBe(false);
     });
 
     it("selects the object clicked, as fractions of the image, and places it on the card", async () => {
@@ -85,8 +99,8 @@ describe("smartSelectStore", () => {
         await settle();
 
         const [args] = callsTo("select_object");
-        expect(args).toMatchObject({ path: PATH, holes: true, preview: false });
-        expect(args.pieces).toEqual([{ corners: [{ x: 0.5, y: 0.5 }], subtract: false, size: null }]);
+        expect(args).toMatchObject({ model: "sam21Large", path: PATH, holes: true, preview: false });
+        expect(args.pieces).toEqual([{ point: { x: 0.5, y: 0.5 }, subtract: false, size: null }]);
         expect(args.deviation).toBeCloseTo(0.15 / 69);
         expect(smart().rings).toHaveLength(1);
         expect(smart().rings[0].map((v) => [v.x, v.y])).toEqual([[7, 7], [17, 7], [17, 17], [7, 17]]);
@@ -129,9 +143,9 @@ describe("smartSelectStore", () => {
         await settle();
         const asked = callsTo("select_object");
         expect(asked).toHaveLength(2);
-        expect(asked[0].pieces).toEqual([{ corners: [{ x: 0.5, y: 0.5 }], subtract: false, size: null }]);
+        expect(asked[0].pieces).toEqual([{ point: { x: 0.5, y: 0.5 }, subtract: false, size: null }]);
         expect(asked.every((args) => args.preview)).toBe(true);
-        expect(asked[1].pieces[0].corners[0].x).toBeCloseTo(15 / 69);
+        expect(asked[1].pieces[0].point.x).toBeCloseTo(15 / 69);
         expect(smart().hover).toMatchObject({ point: { x: 12, y: 12 }, candidates: 3, chosen: 1 });
         // The preview is not the selection.
         expect(smart().rings).toEqual([]);
@@ -151,7 +165,7 @@ describe("smartSelectStore", () => {
         smart().pick(1);
         expect(smart().size).toBe(2);
         await settle();
-        expect(callsTo("select_object").at(-1)!.pieces).toEqual([{ corners: [expect.anything()], subtract: false, size: 2 }]);
+        expect(callsTo("select_object").at(-1)!.pieces).toEqual([{ point: expect.anything(), subtract: false, size: 2 }]);
         smart().hoverAt({ x: 40, y: 40 });
         await settle();
         expect(callsTo("select_object").at(-1)!.pieces[0].size).toBe(2);
@@ -169,14 +183,49 @@ describe("smartSelectStore", () => {
         expect(callsTo("select_object").at(-1)!.pieces[0].size).toBe(0);
     });
 
-    it("adds or cuts out the object in a box dragged round it", async () => {
+    it("finds the clicks' objects again with the other model, which is kept for next time", async () => {
         await opened();
         smart().click({ x: 10, y: 10 }, "new");
-        smart().box({ x: -3, y: -3 }, { x: 66, y: 91 }, "subtract");
+        smart().click({ x: 20, y: 10 }, "add");
+        smart().pick(1);
         await settle();
-        const [click, boxed] = callsTo("select_object").at(-1)!.pieces;
-        expect(click.subtract).toBe(false);
-        expect(boxed).toEqual({ corners: [{ x: 0, y: 0 }, { x: 1, y: 1 }], subtract: true, size: null });
+
+        smart().setObjectModel("mobileSam");
+        expect(smart().objectModel).toBe("mobileSam");
+        await settle();
+        await settle();
+        expect(callsTo("object_model_ready").at(-1)).toEqual({ model: "mobileSam" });
+        expect(callsTo("prepare_object_select").at(-1)).toEqual({ model: "mobileSam", path: PATH });
+        const again = callsTo("select_object").at(-1)!;
+        expect(again.model).toBe("mobileSam");
+        // The same clicks, at the size the new model rates best.
+        expect(again.pieces.map((piece: { size: number | null }) => piece.size)).toEqual([null, null]);
+        expect(smart().rings).toHaveLength(1);
+        expect(localStorage.getItem("proxkit.cardArt.smartSelect.objectModel")).toBe("mobileSam");
+
+        // Back again: already known to be here, so not checked again.
+        const checks = callsTo("object_model_ready").length;
+        smart().setObjectModel("sam21Large");
+        await settle();
+        expect(callsTo("object_model_ready")).toHaveLength(checks);
+        expect(callsTo("select_object").at(-1)!.model).toBe("sam21Large");
+    });
+
+    it("shows nothing with a model not downloaded, and downloads the one in use", async () => {
+        await opened();
+        smart().click({ x: 10, y: 10 }, "new");
+        await settle();
+        backend({ ready: false });
+        smart().setObjectModel("mobileSam");
+        await settle();
+        expect(smart().model).toBe("missing");
+        expect(smart().rings).toEqual([]);
+
+        backend();
+        await smart().downloadModel();
+        expect(callsTo("download_object_model").at(-1)).toMatchObject({ model: "mobileSam" });
+        expect(smart().models).toEqual({ mobileSam: "ready", sam21Large: "ready" });
+        expect(smart().rings).toHaveLength(1);
     });
 
     it("uses the wand's settings for colour, adding and cutting out", async () => {

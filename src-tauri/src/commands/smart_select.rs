@@ -16,7 +16,26 @@ use ts_rs::TS;
 use super::card_text::{traced_point, ImagePoint, TracedPoint};
 use crate::segment::{self, Seed, Selection};
 
-/// How far the object select model's download has got, in bytes.
+/// Which model object select finds things with: MobileSAM, quick on the
+/// processor, or SAM 2.1 Large, far finer, on the graphics card.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../src/types/generated/")]
+pub enum ObjectModel {
+    MobileSam,
+    Sam21Large,
+}
+
+impl From<ObjectModel> for segment::ObjectModel {
+    fn from(model: ObjectModel) -> segment::ObjectModel {
+        match model {
+            ObjectModel::MobileSam => segment::ObjectModel::MobileSam,
+            ObjectModel::Sam21Large => segment::ObjectModel::Sam21Large,
+        }
+    }
+}
+
+/// How far an object select model's download has got, in bytes.
 #[derive(Debug, Clone, Serialize, TS)]
 #[ts(export, export_to = "../../src/types/generated/")]
 pub struct ModelDownload {
@@ -24,13 +43,12 @@ pub struct ModelDownload {
     pub total: u32,
 }
 
-/// A piece of an object selection: the object at a click, or in the box
-/// between two corners - as fractions of the image's width and height -
-/// added to the selection or cut out of it.
+/// A piece of an object selection: the object at a click - as fractions of
+/// the image's width and height - added to the selection or cut out of it.
 #[derive(Debug, Clone, Deserialize, TS)]
 #[ts(export, export_to = "../../src/types/generated/")]
 pub struct ObjectPiece {
-    pub corners: Vec<ImagePoint>,
+    pub point: ImagePoint,
     pub subtract: bool,
     /// Which of the masks a click could mean, from the smallest; the one the
     /// model rates best if none.
@@ -75,10 +93,10 @@ impl From<Selection> for SmartSelection {
     }
 }
 
-/// Where the object select model is kept.
+/// Where the object select models are kept.
 fn models(app: &AppHandle) -> Result<PathBuf, String> {
     let data = app.path().app_local_data_dir().map_err(|e| format!("Could not find the app's data folder: {e}"))?;
-    Ok(segment::model_folder(&data))
+    Ok(segment::models_folder(&data))
 }
 
 /// Image work is slow next to an IPC call, so it runs off the async runtime.
@@ -88,19 +106,19 @@ async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> 
         .map_err(|e| format!("Smart select stopped unexpectedly: {e}"))?
 }
 
-/// Whether object select's model has been downloaded.
+/// Whether an object select model has been downloaded.
 #[tauri::command]
-pub fn object_model_ready(app: AppHandle) -> Result<bool, String> {
-    Ok(segment::model_ready(&models(&app)?))
+pub fn object_model_ready(app: AppHandle, model: ObjectModel) -> Result<bool, String> {
+    Ok(segment::model_ready(&models(&app)?, model.into()))
 }
 
-/// Downloads object select's model, telling `on_progress` how far it has got.
+/// Downloads an object select model, telling `on_progress` how far it has got.
 #[tauri::command]
-pub async fn download_object_model(app: AppHandle, on_progress: Channel<ModelDownload>) -> Result<(), String> {
+pub async fn download_object_model(app: AppHandle, model: ObjectModel, on_progress: Channel<ModelDownload>) -> Result<(), String> {
     let folder = models(&app)?;
     // A message a percent, not one for every piece of the file.
     let mut last_percent = None;
-    segment::download_model(&folder, |received, total| {
+    segment::download_model(&folder, model.into(), |received, total| {
         let percent = received * 100 / total.max(1);
         if last_percent != Some(percent) {
             last_percent = Some(percent);
@@ -110,16 +128,17 @@ pub async fn download_object_model(app: AppHandle, on_progress: Channel<ModelDow
     .await
 }
 
-/// Gets object select ready for the card image at `path` - loads the model
-/// and reads the image - so the first click is quick.
+/// Gets object select ready for the card image at `path` - loads `model`
+/// and reads the image - so the first click is quick. Whether the model runs
+/// on the graphics card.
 #[tauri::command]
-pub async fn prepare_object_select(app: AppHandle, path: String) -> Result<(), String> {
+pub async fn prepare_object_select(app: AppHandle, model: ObjectModel, path: String) -> Result<bool, String> {
     let folder = models(&app)?;
-    off_thread(move || segment::prepare(&folder, &path)).await
+    off_thread(move || segment::prepare(&folder, model.into(), &path)).await
 }
 
-/// What `pieces` select in the card image at `path`, in turn: the object
-/// at each click, or in each box, added or cut out. A single piece is what a
+/// What `pieces` select in the card image at `path`, in turn, found by
+/// `model`: the object at each click, added or cut out. A single piece is what a
 /// click there would select, for showing before it is made - a `preview`,
 /// whose masks are kept apart from the pieces clicked. Edges stray at most
 /// `deviation`, a fraction of the image's width; holes are filled in unless
@@ -127,6 +146,7 @@ pub async fn prepare_object_select(app: AppHandle, path: String) -> Result<(), S
 #[tauri::command]
 pub async fn select_object(
     app: AppHandle,
+    model: ObjectModel,
     path: String,
     pieces: Vec<ObjectPiece>,
     deviation: f32,
@@ -136,16 +156,17 @@ pub async fn select_object(
     let folder = models(&app)?;
     let pieces: Vec<segment::ObjectPiece> = pieces
         .into_iter()
-        .map(|piece| match piece.corners.len() {
-            1 | 2 => Ok(segment::ObjectPiece {
-                corners: piece.corners.iter().map(|c| [c.x, c.y]).collect(),
-                subtract: piece.subtract,
-                size: piece.size.map(|size| size as usize),
-            }),
-            n => Err(format!("A piece is a click or a box, not {n} corners.")),
+        .map(|piece| segment::ObjectPiece {
+            point: [piece.point.x, piece.point.y],
+            subtract: piece.subtract,
+            size: piece.size.map(|size| size as usize),
         })
-        .collect::<Result<_, _>>()?;
-    off_thread(move || segment::select_object(&folder, &path, &pieces, deviation.max(0.0), holes, preview).map(SmartSelection::from)).await
+        .collect();
+    let model = model.into();
+    off_thread(move || {
+        segment::select_object(&folder, model, &path, &pieces, deviation.max(0.0), holes, preview).map(SmartSelection::from)
+    })
+    .await
 }
 
 /// What the magic wand's `clicks` select in the card image at `path`, in

@@ -139,7 +139,7 @@ type Drag =
         moved: boolean;
     }
     | {
-        /** A click of smart select - or, for object select, a box dragged round the object. */
+        /** A click of smart select. Dragged away, it is no click. */
         kind: "smart";
         pointerId: number;
         startPoint: Point;
@@ -709,7 +709,6 @@ export function CardArtCanvas() {
     const closeSmart = useSmartSelectStore((s) => s.close);
     const setSmartMode = useSmartSelectStore((s) => s.setMode);
     const clickSmart = useSmartSelectStore((s) => s.click);
-    const boxSmart = useSmartSelectStore((s) => s.box);
     const undoSmartClick = useSmartSelectStore((s) => s.undoClick);
     const pickSmart = useSmartSelectStore((s) => s.pick);
     const clearSmart = useSmartSelectStore((s) => s.clear);
@@ -1324,14 +1323,7 @@ export function CardArtCanvas() {
             drag.moved = true;
             setMarquee([drag.startPoint, point]);
         } else if (drag.kind === "smart") {
-            // Object select's box round the object. The wand only clicks.
-            if (smartMode !== "object") return;
-            if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) {
-                return;
-            }
-            if (!drag.moved) hoverSmart(null);
-            drag.moved = true;
-            setMarquee([drag.startPoint, point]);
+            if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) >= DRAG_THRESHOLD) drag.moved = true;
         } else if (drag.kind === "place") {
             if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) {
                 return;
@@ -1395,10 +1387,7 @@ export function CardArtCanvas() {
         if (drag.kind === "pan") {
             setIsPanning(false);
         } else if (drag.kind === "smart") {
-            setMarquee(null);
-            const point = toCard(event);
-            if (drag.moved && point) boxSmart(drag.startPoint, point, drag.click);
-            else clickSmart(drag.startPoint, drag.click);
+            if (!drag.moved) clickSmart(drag.startPoint, drag.click);
         } else if (drag.kind === "place") {
             // The draft is the canvas's own until it is finished.
         } else if (drag.kind === "marquee") {
@@ -1562,14 +1551,14 @@ export function CardArtCanvas() {
                             <Handles shape={selected} scale={activeView.scale} activeVertex={activeVertex} />
                         )}
 
-                        {(tool === "select" || tool === "smart") && marquee && <SelectionBox corners={marquee} />}
+                        {tool === "select" && marquee && <SelectionBox corners={marquee} />}
 
                         {tool === "smart" && (
                             <SmartSelectionLayer
                                 rings={smartRings}
                                 pieces={smartPieces}
                                 seeds={smartSeeds}
-                                hover={marquee ? null : smartHover}
+                                hover={smartHover}
                                 hoverKind={smartKind}
                                 scale={activeView.scale}
                             />

@@ -80,7 +80,7 @@ impl Prompt {
 }
 
 /// The side of the decoder's masks, which cover its 1024-pixel input.
-const LOW_RES: usize = 256;
+pub const LOW_RES: usize = 256;
 
 /// A mask the decoder offers: how good it expects it to be, and its logits -
 /// above 0 is in the mask - at the decoder's own 256 by 256.
@@ -88,24 +88,26 @@ pub struct Candidate {
     pub score: f32,
     low: Vec<f32>,
     area: usize,
+    /// The mask's cells to a working pixel, across and down.
+    cells: [f32; 2],
 }
 
 impl Candidate {
-    /// The mask's logits over the working image, scaled up as the model's own
-    /// export does: bilinear (PyTorch's, corners not aligned) to the input's
-    /// 1024 square, cropped to the image in its top-left.
+    /// The mask's logits over the working image, scaled up as the models' own
+    /// code does: bilinear (PyTorch's, corners not aligned), the mask's top
+    /// left on the image's. MobileSAM's masks cover its square input, the
+    /// image in its top-left; SAM 2's are the image's, squeezed square.
     pub fn field(&self, working: &Working) -> Vec<f32> {
         let (width, height) = working.size();
-        let scale = LOW_RES as f32 / INPUT_SIZE as f32;
-        let source = |i: usize| {
+        let source = |i: usize, scale: f32| {
             let s = ((i as f32 + 0.5) * scale - 0.5).max(0.0);
             let lo = (s.floor() as usize).min(LOW_RES - 1);
             (lo, (lo + 1).min(LOW_RES - 1), s - lo as f32)
         };
-        let columns: Vec<(usize, usize, f32)> = (0..width).map(source).collect();
+        let columns: Vec<(usize, usize, f32)> = (0..width).map(|x| source(x, self.cells[0])).collect();
         let mut field = Vec::with_capacity(width * height);
         for y in 0..height {
-            let (y0, y1, fy) = source(y);
+            let (y0, y1, fy) = source(y, self.cells[1]);
             let (top, bottom) = (&self.low[y0 * LOW_RES..][..LOW_RES], &self.low[y1 * LOW_RES..][..LOW_RES]);
             for &(x0, x1, fx) in &columns {
                 let upper = top[x0] + (top[x1] - top[x0]) * fx;
@@ -115,6 +117,30 @@ impl Candidate {
         }
         field
     }
+}
+
+/// The masks a decoder offered, with their scores, as candidates, smallest
+/// first, leaving out empty ones and repeats. `cells` are a mask's cells to
+/// a working pixel, across and down.
+pub fn offered(masks: impl IntoIterator<Item = (f32, Vec<f32>)>, cells: [f32; 2]) -> Vec<Candidate> {
+    let mut found: Vec<Candidate> = masks
+        .into_iter()
+        .map(|(score, low)| {
+            let area = low.iter().filter(|&&v| v > 0.0).count();
+            Candidate { score, low, area, cells }
+        })
+        .filter(|candidate| candidate.area > 0)
+        .collect();
+    // The better of two near-identical masks stays.
+    found.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut kept: Vec<Candidate> = Vec::new();
+    for candidate in found {
+        if kept.iter().all(|k| overlap(&k.low, &candidate.low) < SAME_MASK) {
+            kept.push(candidate);
+        }
+    }
+    kept.sort_by_key(|candidate| candidate.area);
+    kept
 }
 
 /// Points in the decoder's input: the prompt's, a box as its two corners,
@@ -151,9 +177,9 @@ fn overlap(a: &[f32], b: &[f32]) -> f32 {
 /// Masks this close to one already offered are the same mask.
 const SAME_MASK: f32 = 0.95;
 
-/// The masks for a prompt, smallest first, leaving out empty ones and
-/// repeats. For a single click, the small, middle and large readings of it;
-/// otherwise the decoder's one best guess.
+/// MobileSAM's masks for a prompt, smallest first, leaving out empty ones
+/// and repeats. For a single click, the small, middle and large readings of
+/// it; otherwise the decoder's one best guess.
 pub fn candidates(sam: &Sam, embedding: &Tensor<f32>, working: &Working, prompt: &Prompt) -> Result<Vec<Candidate>, String> {
     let (width, height) = working.size();
     let (coords, labels) = decoder_points(prompt);
@@ -190,25 +216,9 @@ pub fn candidates(sam: &Sam, embedding: &Tensor<f32>, working: &Working, prompt:
     }
 
     let which: Vec<usize> = if prompt.is_ambiguous() && offered > 1 { (1..offered).collect() } else { vec![0] };
-    let mut found: Vec<Candidate> = which
-        .into_iter()
-        .map(|m| {
-            let low: Vec<f32> = masks.slice((0, m)).to_vec();
-            let area = low.iter().filter(|&&v| v > 0.0).count();
-            Candidate { score: scores[m], low, area }
-        })
-        .filter(|candidate| candidate.area > 0)
-        .collect();
-    // The better of two near-identical masks stays.
-    found.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let mut kept: Vec<Candidate> = Vec::new();
-    for candidate in found {
-        if kept.iter().all(|k| overlap(&k.low, &candidate.low) < SAME_MASK) {
-            kept.push(candidate);
-        }
-    }
-    kept.sort_by_key(|candidate| candidate.area);
-    Ok(kept)
+    // Its masks cover the 1024-pixel square the working image sits in.
+    let cells = LOW_RES as f32 / INPUT_SIZE as f32;
+    Ok(self::offered(which.into_iter().map(|m| (scores[m], masks.slice((0, m)).to_vec())), [cells, cells]))
 }
 
 /// The decoder's own masks, scaled up by the model, for checking `Candidate::field`.
@@ -269,7 +279,7 @@ mod tests {
         // pixel's value is where its middle falls in the cells', clamped at
         // the edge as PyTorch clamps it.
         let low: Vec<f32> = (0..LOW_RES * LOW_RES).map(|i| (i % LOW_RES) as f32).collect();
-        let candidate = Candidate { score: 1.0, low, area: 1 };
+        let candidate = Candidate { score: 1.0, low, area: 1, cells: [0.25, 0.25] };
         let working = Working::new(&RgbImage::new(1024, 1024));
         let field = candidate.field(&working);
         assert_eq!(field.len(), 1024 * 1024);
@@ -279,6 +289,34 @@ mod tests {
         let narrow = Working::new(&RgbImage::new(512, 1024));
         assert_eq!(candidate.field(&narrow).len(), 512 * 1024);
         assert_eq!(candidate.field(&narrow)[511], field[511]);
+    }
+
+    #[test]
+    fn scales_masks_covering_the_image_to_its_shape() {
+        // SAM 2's masks are the image squeezed square: a half-width image
+        // takes the mask's columns twice as fast as its rows.
+        let low: Vec<f32> = (0..LOW_RES * LOW_RES).map(|i| (i % LOW_RES) as f32 + (i / LOW_RES) as f32 * 1000.0).collect();
+        let narrow = Working::new(&RgbImage::new(512, 1024));
+        let candidate = Candidate { score: 1.0, low, area: 1, cells: [0.5, 0.25] };
+        let field = candidate.field(&narrow);
+        assert_eq!(field.len(), 512 * 1024);
+        // Across, the last column; down, the last row.
+        assert_eq!(field[511], 255.0);
+        assert_eq!(field[1023 * 512], 255_000.0);
+        // Two pixels to a cell across: the middle of pixel 2 is cell 0.75.
+        assert_eq!(field[2], 0.75);
+    }
+
+    #[test]
+    fn offers_masks_smallest_first_without_empty_ones_or_repeats() {
+        let mask = |cells: usize| -> Vec<f32> { (0..LOW_RES * LOW_RES).map(|i| if i < cells { 1.0 } else { -1.0 }).collect() };
+        let offered = offered(
+            [(0.5, mask(1000)), (0.9, mask(990)), (0.7, mask(0)), (0.6, mask(200))],
+            [0.25, 0.25],
+        );
+        // The empty mask goes, and of the two near the same, the better rated.
+        let kept: Vec<(f32, usize)> = offered.iter().map(|c| (c.score, c.area)).collect();
+        assert_eq!(kept, vec![(0.6, 200), (0.9, 990)]);
     }
 
     #[test]

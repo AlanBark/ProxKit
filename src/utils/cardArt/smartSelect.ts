@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { CARD_DIMENSIONS } from "../../types/card";
 import type { ModelDownload } from "../../types/generated/ModelDownload";
+import type { ObjectModel } from "../../types/generated/ObjectModel";
 import type { SmartSelection } from "../../types/generated/SmartSelection";
 import { cardToImageFraction, tracedVertices } from "./cardText";
 import { MIN_AREA_POINTS, type Point, type Vertex } from "./types";
@@ -10,7 +11,8 @@ import { MIN_AREA_POINTS, type Point, type Vertex } from "./types";
  * side's `segment` module.
  *
  * - Object select finds the object clicked, as Photoshop's Object Selection
- *   does, with Segment Anything (MobileSAM). Its model is downloaded the
+ *   does, with Segment Anything: MobileSAM, quick on the processor, or SAM
+ *   2.1 Large, far finer, on the graphics card. Each model is downloaded the
  *   first time it is used.
  * - The magic wand takes the colour clicked.
  *
@@ -25,10 +27,22 @@ import { MIN_AREA_POINTS, type Point, type Vertex } from "./types";
 
 export type SmartSelectMode = "object" | "colour";
 
-/** A piece of an object selection, on the card: the object at a click, or in a box; added, or cut out. */
+export type { ObjectModel };
+
+/** What the controls say of each object select model. */
+export const OBJECT_MODELS: Record<ObjectModel, { label: string; name: string; mb: number; note: string }> = {
+    mobileSam: { label: "Fast", name: "MobileSAM", mb: 45, note: "Quick on any computer; rough on fine detail." },
+    sam21Large: {
+        label: "Detailed",
+        name: "SAM 2.1 Large",
+        mb: 910,
+        note: "Follows fine detail closely. Quick on a graphics card, slow without one.",
+    },
+};
+
+/** A piece of an object selection, on the card: the object at a click, added or cut out. */
 export interface ObjectPieceOnCard {
-    /** One point for a click, two corners for a box. */
-    corners: Point[];
+    point: Point;
     subtract: boolean;
     /** Which of the masks a click could mean, from the smallest; null for the one the model rates best. */
     size: number | null;
@@ -40,20 +54,23 @@ export interface WandClickOnCard {
     subtract: boolean;
 }
 
-export function objectModelReady(): Promise<boolean> {
-    return invoke<boolean>("object_model_ready");
+export function objectModelReady(model: ObjectModel): Promise<boolean> {
+    return invoke<boolean>("object_model_ready", { model });
 }
 
-/** Downloads object select's model, calling `onProgress` with the fraction done. */
-export function downloadObjectModel(onProgress: (fraction: number) => void): Promise<void> {
+/** Downloads an object select model, calling `onProgress` with the fraction done. */
+export function downloadObjectModel(model: ObjectModel, onProgress: (fraction: number) => void): Promise<void> {
     const channel = new Channel<ModelDownload>();
     channel.onmessage = ({ received, total }) => onProgress(total > 0 ? received / total : 0);
-    return invoke<void>("download_object_model", { onProgress: channel });
+    return invoke<void>("download_object_model", { model, onProgress: channel });
 }
 
-/** Loads the model and reads the image at `path`, so the first click is quick. */
-export function prepareObjectSelect(path: string): Promise<void> {
-    return invoke<void>("prepare_object_select", { path });
+/**
+ * Loads `model` and reads the image at `path`, so the first click is quick.
+ * Whether the model runs on the graphics card.
+ */
+export function prepareObjectSelect(model: ObjectModel, path: string): Promise<boolean> {
+    return invoke<boolean>("prepare_object_select", { model, path });
 }
 
 /** A length on the card as a fraction of the image's width. */
@@ -69,12 +86,13 @@ export interface EdgeSettings {
 }
 
 /**
- * What `pieces` select, in turn: the object at each click or in each box,
+ * What `pieces` select, in turn, found by `model`: the object at each click,
  * added or cut out. The selection's `candidates` and `chosen` are the last
  * piece's. A `preview` - what a click would take, shown before it is made -
  * is kept apart in Rust from the pieces clicked.
  */
 export function selectObject(
+    model: ObjectModel,
     path: string,
     bleed: number,
     pieces: ObjectPieceOnCard[],
@@ -82,10 +100,11 @@ export function selectObject(
     preview = false
 ): Promise<SmartSelection> {
     return invoke<SmartSelection>("select_object", {
+        model,
         preview,
         path,
         pieces: pieces.map((piece) => ({
-            corners: piece.corners.map((corner) => cardToImageFraction(corner, bleed)),
+            point: cardToImageFraction(piece.point, bleed),
             subtract: piece.subtract,
             size: piece.size,
         })),
