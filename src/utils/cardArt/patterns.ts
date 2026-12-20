@@ -1,6 +1,7 @@
 import type { AreaFill, AreaShape, Point, Shape } from "./types";
 import { GEAR_FLANK_DEGREES, GEAR_TEETH, circuit, echoes, gears, honeycomb, swirls } from "./fills";
 import { shapePaths } from "./geometry";
+import { MUSIC_SCATTERED, MUSIC_STAVES, music } from "./music";
 import { insetRegion, regionRings, visibleRegion } from "./regions";
 
 /**
@@ -152,6 +153,43 @@ const SWIRL_SIZE: PatternParam = {
     max: 40,
     step: 0.5,
     defaultValue: 12,
+};
+
+const MUSIC_STYLE: PatternParam = {
+    key: "style",
+    label: "Style",
+    unit: "",
+    min: MUSIC_STAVES,
+    max: MUSIC_SCATTERED,
+    step: 1,
+    defaultValue: MUSIC_STAVES,
+    options: [
+        { value: MUSIC_STAVES, label: "Staves" },
+        { value: MUSIC_SCATTERED, label: "Scattered" },
+    ],
+};
+
+/** A staff's height, line to line; scattered notes are drawn to the same scale. */
+const STAFF_SIZE: PatternParam = {
+    key: "staff",
+    label: "Size",
+    unit: "mm",
+    // Smaller, and a pen's lines run the staff together.
+    min: 4,
+    max: 20,
+    step: 0.5,
+    defaultValue: 6,
+};
+
+/** How much the staves rise and fall, or the scattered notes sway. */
+const WAVE: PatternParam = {
+    key: "wave",
+    label: "Wave",
+    unit: "%",
+    min: 0,
+    max: 100,
+    step: 5,
+    defaultValue: 40,
 };
 
 const DENSITY: PatternParam = {
@@ -329,6 +367,13 @@ export const PATTERNS: readonly PatternDefinition[] = [
         description: "Circuit board traces, pads and vias",
         params: [{ ...FLOW_SPACING, label: "Trace spacing" }, DENSITY, ROTATION, VARIATION],
         generate: (rings, p) => circuit(rings, p.spacing, p.density, p.rotation, p.seed),
+    },
+    {
+        id: "music",
+        label: "Music",
+        description: "Flowing staves of notes, or notes scattered loose",
+        params: [MUSIC_STYLE, STAFF_SIZE, WAVE, { ...DENSITY, label: "Busyness" }, FLOW, VARIATION],
+        generate: (rings, p) => music(rings, p.style, p.staff, p.wave, p.density, p.rotation, p.seed),
     },
 ];
 

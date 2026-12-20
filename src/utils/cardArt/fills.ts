@@ -24,14 +24,14 @@ export const GEAR_TEETH = 12;
 export const GEAR_FLANK_DEGREES = 10;
 
 /** Guard against a setting that would draw an unbounded number of things. */
-const MAX_ITEMS = 200000;
+export const MAX_ITEMS = 200000;
 /** How many sheets are kept, so going back to recent settings is instant. */
 const SHEETS_KEPT = 12;
 
 const sheets = new Map<string, Point[][]>();
 
 /** The sheet for `key`, made by `make` if it is not kept already. */
-function sheet(key: string, make: () => Point[][]): Point[][] {
+export function sheet(key: string, make: () => Point[][]): Point[][] {
     const kept = sheets.get(key);
     if (kept) {
         // Most recently used last, so the oldest is first to go.
@@ -46,7 +46,7 @@ function sheet(key: string, make: () => Point[][]): Point[][] {
 }
 
 /** A point turned by an angle about the card's origin, into a pattern's own frame and back. */
-interface Frame {
+export interface Frame {
     toLocal: (p: Point) => Point;
     toCard: (p: Point) => Point;
 }
@@ -62,7 +62,7 @@ function cosSin(angleDegrees: number): [number, number] {
     return [Math.cos(radians), Math.sin(radians)];
 }
 
-function frame(angleDegrees: number): Frame {
+export function frame(angleDegrees: number): Frame {
     // Card y runs down, so "anticlockwise as seen" is a clockwise turn here.
     const [cos, sin] = cosSin(angleDegrees);
     return {
@@ -71,7 +71,7 @@ function frame(angleDegrees: number): Frame {
     };
 }
 
-interface Bounds {
+export interface Bounds {
     minX: number;
     minY: number;
     maxX: number;
@@ -97,12 +97,12 @@ const CARD_CORNERS: Point[] = [
 ];
 
 /** The card's extent in a pattern's own frame - all a sheet has to cover. */
-function cardBounds(f: Frame): Bounds {
+export function cardBounds(f: Frame): Bounds {
     return bounds(CARD_CORNERS.map(f.toLocal));
 }
 
 /** A small, fast seeded generator (mulberry32): the same seed gives the same numbers. */
-function random(seed: number): () => number {
+export function random(seed: number): () => number {
     let state = (Math.floor(seed) * 0x9e3779b9) >>> 0;
     return () => {
         state = (state + 0x6d2b79f5) >>> 0;
@@ -135,7 +135,7 @@ function offLine(p: Point, a: Point, b: Point): number {
 }
 
 /** A polyline with the points it does not need dropped, keeping within `tolerance` mm of it (Ramer-Douglas-Peucker). */
-function simplify(path: Point[], tolerance: number): Point[] {
+export function simplify(path: Point[], tolerance: number): Point[] {
     if (path.length < 3) return path;
     const keep = new Uint8Array(path.length);
     keep[0] = 1;

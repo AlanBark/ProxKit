@@ -59,7 +59,7 @@ const closedLoop = (path: Point[]) =>
     path.length > 3 && Math.hypot(path[0].x - path[path.length - 1].x, path[0].y - path[path.length - 1].y) < 1e-6;
 
 describe("every new pattern", () => {
-    for (const id of ["outline", "polygon", "gears", "swirls", "pcb"]) {
+    for (const id of ["outline", "polygon", "gears", "swirls", "pcb", "music"]) {
         it(`${id} draws inside the area, out of its holes, the same every time`, () => {
             const area = { id: "a", kind: "area" as const, name: "A", rings: region, fill: defaultFill(id), outline: false };
             const paths = areaFillPaths(area);
@@ -70,7 +70,7 @@ describe("every new pattern", () => {
     }
 
     it("has its settings in the registry, with defaults in range", () => {
-        for (const id of ["outline", "polygon", "gears", "swirls", "pcb"]) {
+        for (const id of ["outline", "polygon", "gears", "swirls", "pcb", "music"]) {
             const pattern = PATTERNS.find((p) => p.id === id)!;
             for (const param of pattern.params) {
                 expect(param.defaultValue).toBeGreaterThanOrEqual(param.min);
@@ -269,7 +269,7 @@ describe("sheets", () => {
         const big: Point[] = [{ x: 5, y: 5 }, { x: 55, y: 5 }, { x: 55, y: 80 }, { x: 5, y: 80 }];
         // The same area with a corner pulled in.
         const edited: Point[] = [{ x: 5, y: 5 }, { x: 55, y: 5 }, { x: 40, y: 60 }, { x: 5, y: 80 }];
-        for (const id of ["polygon", "gears", "swirls", "pcb"]) {
+        for (const id of ["polygon", "gears", "swirls", "pcb", "music"]) {
             const fill = (rings: Point[][]) =>
                 areaFillPaths({ id: "a", kind: "area", name: "A", rings, fill: defaultFill(id), outline: false });
             // Cutting the first fill to the edited area gives the edited area's fill.
