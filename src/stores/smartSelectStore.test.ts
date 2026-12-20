@@ -181,9 +181,9 @@ describe("smartSelectStore", () => {
         smart().hoverAt({ x: 10, y: 10 });
         await settle();
         expect(shownHover(smart())).toMatchObject({ point: { x: 10, y: 10 } });
-        // Alt-clicking nothing does nothing, so shows nothing.
+        // With Alt, what an Alt-click would cut out of the area under it.
         smart().setKind("subtract");
-        expect(shownHover(smart())).toBeNull();
+        expect(shownHover(smart())).toBe(smart().hover);
         smart().setKind("new");
 
         smart().click({ x: 10, y: 10 }, "new");
@@ -239,6 +239,27 @@ describe("smartSelectStore", () => {
         smart().click({ x: 20, y: 20 }, "add");
         answer(SQUARE);
         expect(await cutting).toBeNull();
+    });
+
+    it("takes the preview's size only for a click where it was previewed", async () => {
+        await opened();
+        smart().hoverAt({ x: 10, y: 10 });
+        await settle();
+        // The preview is still for the last place when the click lands elsewhere.
+        smart().click({ x: 30, y: 30 }, "new");
+        expect(smart().pieces[0].size).toBeNull();
+        smart().click({ x: 10, y: 10 }, "new");
+        expect(smart().pieces[0].size).toBe(1);
+    });
+
+    it("grows what a click would select for an Alt-click cut with nothing selected", async () => {
+        await opened();
+        const rings = await smart().cutShapeAt({ x: 31.5, y: 44 });
+        expect(rings).toHaveLength(1);
+        const asked = callsTo("select_object").at(-1)!;
+        expect(asked.pieces).toEqual([{ point: { x: 0.5, y: 0.5 }, subtract: false, size: null }]);
+        expect(asked.edges.grow).toBeCloseTo((0.15 + 0.05) / 69);
+        expect(smart().pieces).toEqual([]);
     });
 
     it("resizes the last piece clicked when nothing is pointed at", async () => {

@@ -143,6 +143,12 @@ interface SmartSelectState {
      * areas; null if there is none, or it changes before this is ready.
      */
     cutShape: () => Promise<Vertex[][] | null>;
+    /**
+     * What a click at `point` would select, grown as `cutShape` grows it - for
+     * an Alt-click with nothing selected, which cuts it out of the area under
+     * it; null if there is nothing there.
+     */
+    cutShapeAt: (point: Point) => Promise<Vertex[][] | null>;
     setTolerance: (value: number) => void;
     setContiguous: (value: boolean) => void;
     setDeviation: (mm: number) => void;
@@ -166,13 +172,18 @@ function started(state: SmartSelectState): boolean {
 
 /**
  * The preview to show of what a click would take. Before anything is
- * selected, what a click starts; after, only while Shift or Alt is held - what
- * it would add or cut out - not a new selection under the pointer all the
- * while. Cutting out of nothing does nothing, so shows nothing.
+ * selected, what a click starts - or with Alt, what it would cut out of the
+ * area under it, which the canvas shows only where there is one; after, only
+ * while Shift or Alt is held - what it would add or cut out - not a new
+ * selection under the pointer all the while.
  */
 export function shownHover(state: SmartSelectState): HoverPreview | null {
-    const shown = started(state) ? state.kind !== "new" : state.kind !== "subtract";
-    return shown ? state.hover : null;
+    return started(state) && state.kind === "new" ? null : state.hover;
+}
+
+/** Whether two places are one: a click where the pointer was last previewed. */
+function samePlace(a: Point, b: Point): boolean {
+    return Math.hypot(a.x - b.x, a.y - b.y) < 0.01;
 }
 
 function message(error: unknown): string {
@@ -271,6 +282,29 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
         } finally {
             hoverBusy = false;
             void pumpHover();
+        }
+    };
+
+    /**
+     * What `pieces` (object select) or `seeds` (the wand) select, grown by
+     * `CUT_MARGIN` past the deviation to cut out of areas; null if the
+     * selection changes before it is ready, or it fails.
+     */
+    const grownSelection = async (pieces: ObjectPieceOnCard[], seeds: WandClickOnCard[]): Promise<Vertex[][] | null> => {
+        const state = get();
+        const { imagePath, bleed, mode } = state;
+        if (!imagePath || (mode === "object" && state.model !== "ready")) return null;
+        const mine = run;
+        const grown = { ...edges(), grow: state.deviation + CUT_MARGIN };
+        try {
+            const selection = mode === "object"
+                ? await selectObject(state.objectModel, imagePath, bleed, pieces, grown)
+                : await selectColour(imagePath, bleed, seeds, state.tolerance, state.contiguous, grown);
+            if (mine !== run) return null;
+            return selectionRings(selection, bleed);
+        } catch (error) {
+            if (mine === run) set({ error: message(error) });
+            return null;
         }
     };
 
@@ -434,8 +468,10 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
         click: (point, kind) => {
             const state = get();
             if (state.mode === "object") {
-                // Takes what the preview showed: the size it was at.
-                const size = state.size ?? state.hover?.chosen ?? null;
+                // Takes what the preview showed - the size it was at - if it
+                // was for this place; a preview still catching up was not.
+                const previewed = state.hover && samePlace(state.hover.point, point) ? state.hover.chosen : null;
+                const size = state.size ?? previewed;
                 if (!addPiece({ point, subtract: kind === "subtract", size }, kind)) return;
             } else {
                 if (kind === "subtract" && state.seeds.length === 0) return;
@@ -499,20 +535,18 @@ export const useSmartSelectStore = create<SmartSelectState>((set, get) => {
 
         cutShape: async () => {
             const state = get();
-            const { imagePath, bleed, mode } = state;
-            if (!imagePath || state.rings.length === 0) return null;
-            const mine = run;
-            const grown = { ...edges(), grow: state.deviation + CUT_MARGIN };
-            try {
-                const selection = mode === "object"
-                    ? await selectObject(state.objectModel, imagePath, bleed, state.pieces, grown)
-                    : await selectColour(imagePath, bleed, state.seeds, state.tolerance, state.contiguous, grown);
-                if (mine !== run) return null;
-                return selectionRings(selection, bleed);
-            } catch (error) {
-                if (mine === run) set({ error: message(error) });
-                return null;
-            }
+            if (state.rings.length === 0) return null;
+            return grownSelection(state.pieces, state.seeds);
+        },
+
+        cutShapeAt: async (point) => {
+            const state = get();
+            const previewed = state.hover && samePlace(state.hover.point, point) ? state.hover.chosen : null;
+            const rings = await grownSelection(
+                [{ point, subtract: false, size: state.size ?? previewed }],
+                [{ point, subtract: false }]
+            );
+            return rings && rings.length > 0 ? rings : null;
         },
 
         setTolerance: (value) => {

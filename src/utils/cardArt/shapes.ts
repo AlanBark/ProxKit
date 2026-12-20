@@ -1,7 +1,8 @@
 import { CARD_RING, sameRing } from "./card";
+import { shapePaths, translateShape } from "./geometry";
 import { defaultFill } from "./patterns";
 import { anyOverlap, unionRings } from "./regions";
-import type { AreaShape, LineShape, Shape, Vertex } from "./types";
+import type { AreaShape, LineShape, Point, Shape, Vertex } from "./types";
 
 /** The next free "Area 3"-style name, so names stay unique as shapes come and go. */
 export function nextShapeName(prefix: string, shapes: Shape[]): string {
@@ -137,4 +138,55 @@ export function createLine(points: Vertex[], closed: boolean, shapes: Shape[]): 
         points,
         closed,
     };
+}
+
+/** A name with any number at its end taken off - "Line 12" to "Line" - or, with nothing left, `fallback`. */
+function namePrefix(name: string, fallback: string): string {
+    return name.replace(/\s*\d+$/, "").trim() || fallback;
+}
+
+/**
+ * Copies of `copied`, to add to `shapes`, moved by `offset`: new ids, and the
+ * next free names in the same run - "Line 12" pastes as the next free "Line".
+ * Shapes copied from a group go in a new group of their own, so hiding or
+ * selecting it does not take in the originals. Copies are never hidden.
+ */
+export function pastedShapes(copied: Shape[], shapes: Shape[], offset: Point): Shape[] {
+    const pasted: Shape[] = [];
+    const groups = new Map<string, string>();
+    for (const shape of copied) {
+        const taken = [...shapes, ...pasted];
+        const copy: Shape = {
+            ...translateShape(shape, offset.x, offset.y),
+            id: crypto.randomUUID(),
+            name: nextShapeName(namePrefix(shape.name, shape.kind === "area" ? "Area" : "Line"), taken),
+        };
+        delete copy.hidden;
+        if (shape.group) {
+            let group = groups.get(shape.group);
+            if (!group) {
+                group = nextGroupName(namePrefix(shape.group, "Group"), taken);
+                groups.set(shape.group, group);
+            }
+            copy.group = group;
+        }
+        pasted.push(copy);
+    }
+    return pasted;
+}
+
+/** The middle of the box round `shapes`; null for none. */
+export function shapesCentre(shapes: Shape[]): Point | null {
+    let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const shape of shapes) {
+        for (const path of shapePaths(shape)) {
+            for (const p of path) {
+                x0 = Math.min(x0, p.x);
+                y0 = Math.min(y0, p.y);
+                x1 = Math.max(x1, p.x);
+                y1 = Math.max(y1, p.y);
+            }
+        }
+    }
+    return x0 <= x1 ? { x: (x0 + x1) / 2, y: (y0 + y1) / 2 } : null;
 }

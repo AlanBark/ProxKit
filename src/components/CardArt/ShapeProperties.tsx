@@ -329,7 +329,8 @@ function PathControls({ shape, update }: { shape: Shape; update: (change: ShapeC
                     </Button>
                     <span className="text-xs opacity-60">
                         Adds a new area of everything on the card outside this one, to fill with a
-                        pattern of its own. Shift-click more areas first to go round them all.
+                        pattern of its own. Shift-click more areas first - or Shift-drag across them -
+                        to go round them all.
                     </span>
                 </div>
             )}

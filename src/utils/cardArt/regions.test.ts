@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { pointInRings } from "./geometry";
-import { clipToRegion, regionOf, visibleRegion, regionRings } from "./regions";
-import type { AreaShape, Point } from "./types";
+import { boxRings, clipToRegion, regionOf, shapesInBox, visibleRegion, regionRings } from "./regions";
+import type { AreaShape, LineShape, Point } from "./types";
 
 /** A small seeded generator, so the shapes are the same every run. */
 function random(seed: number): () => number {
@@ -102,5 +102,59 @@ describe("visibleRegion", () => {
 
     it("leaves nothing of an area wholly covered", () => {
         expect(visibleRegion(square(10, 10, 5), [square(5, 5, 20)])).toEqual([]);
+    });
+});
+
+describe("boxRings", () => {
+    const area = (rings: Point[][]) => rings.reduce((sum, ring) => {
+        let twice = 0;
+        for (let i = 0; i < ring.length; i++) {
+            const a = ring[i];
+            const b = ring[(i + 1) % ring.length];
+            twice += a.x * b.y - b.x * a.y;
+        }
+        return sum + twice / 2;
+    }, 0);
+
+    it("adds boxes together and takes them away, in turn", () => {
+        const joined = boxRings([
+            { a: { x: 0, y: 0 }, b: { x: 10, y: 10 }, subtract: false },
+            { a: { x: 15, y: 5 }, b: { x: 5, y: 15 }, subtract: false },
+        ]);
+        expect(joined).toHaveLength(1);
+        expect(joined[0]).toHaveLength(8);
+        expect(Math.abs(area(joined))).toBeCloseTo(175);
+
+        const holed = boxRings([
+            { a: { x: 0, y: 0 }, b: { x: 30, y: 30 }, subtract: false },
+            { a: { x: 10, y: 10 }, b: { x: 20, y: 20 }, subtract: true },
+        ]);
+        expect(holed).toHaveLength(2);
+        // Holes run the other way round, so the areas sum to what is covered.
+        expect(Math.abs(area(holed))).toBeCloseTo(800);
+        // Corners only: a box has no curves.
+        expect(holed.flat().every((v) => !("handleIn" in v) && !("handleOut" in v))).toBe(true);
+    });
+
+    it("leaves out boxes with nothing inside them", () => {
+        expect(boxRings([{ a: { x: 5, y: 5 }, b: { x: 5, y: 20 }, subtract: false }])).toEqual([]);
+        expect(boxRings([{ a: { x: 0, y: 0 }, b: { x: 10, y: 10 }, subtract: true }])).toEqual([]);
+    });
+});
+
+describe("shapesInBox", () => {
+    const area = (id: string, x0: number, x1: number): AreaShape => ({
+        id, kind: "area", name: id, outline: false, fill: { type: "none", params: {} },
+        rings: [[{ x: x0, y: 0 }, { x: x1, y: 0 }, { x: x1, y: 30 }, { x: x0, y: 30 }]],
+    });
+    const line = (id: string, x0: number, x1: number): LineShape => ({
+        id, kind: "line", name: id, closed: false, points: [{ x: x0, y: 10 }, { x: x1, y: 10 }],
+    });
+
+    it("takes in every area the box reaches into, but only lines wholly inside it", () => {
+        const shapes = [area("big", 0, 40), area("apart", 60, 80), line("inside", 12, 18), line("across", 5, 25)];
+        expect(shapesInBox(shapes, { x: 10, y: 5 }, { x: 20, y: 15 })).toEqual(["big", "inside"]);
+        // Whichever way round it was dragged.
+        expect(shapesInBox(shapes, { x: 70, y: 15 }, { x: 10, y: 5 })).toEqual(["big", "apart", "inside"]);
     });
 });

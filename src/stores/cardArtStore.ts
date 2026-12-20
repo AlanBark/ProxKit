@@ -12,7 +12,7 @@ import type { AreaShape, Shape } from "../utils/cardArt/types";
  */
 
 /** "text" is reviewing the words found on the card - see textReviewStore. */
-export type CardArtTool = "select" | "area" | "line" | "hole" | "pan" | "text" | "smart";
+export type CardArtTool = "select" | "area" | "line" | "hole" | "pan" | "text" | "smart" | "marquee";
 
 /** Undo steps kept. Each is a reference to an immutable shape list, so they are cheap. */
 const HISTORY_LIMIT = 200;

@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { CARD_RING } from "./card";
 import { areaFillPaths } from "./patterns";
-import { AREA_COLOURS, areaColours, backgroundFor, createArea, nextAreaColour, nextGroupName } from "./shapes";
+import {
+    AREA_COLOURS, areaColours, backgroundFor, createArea, nextAreaColour, nextGroupName, pastedShapes, shapesCentre,
+} from "./shapes";
 import type { AreaShape, LineShape } from "./types";
 
 const stroke = (id: string, group?: string, name = id): LineShape => ({
@@ -97,5 +99,36 @@ describe("area colours", () => {
         expect(colours.get("c")).toBe(AREA_COLOURS[0]);
         expect(colours.get("p")).toBe(AREA_COLOURS[1]);
         expect(colours.get("q")).toBe(AREA_COLOURS[2]);
+    });
+});
+
+describe("pastedShapes", () => {
+    it("copies shapes moved, with new ids and the next free names", () => {
+        const line: LineShape = { ...stroke("a", undefined, "Line 3"), points: [{ x: 1, y: 2 }, { x: 3, y: 4, handleOut: { x: 1, y: 0 } }] };
+        const area = { ...createArea([{ x: 0, y: 0 }, { x: 4, y: 0 }, { x: 4, y: 4 }], []), name: "Background 1", hidden: true };
+        const pasted = pastedShapes([line, area], [line, area], { x: 10, y: 5 });
+        expect(pasted).toHaveLength(2);
+        expect(pasted.map((shape) => shape.name)).toEqual(["Line 4", "Background 2"]);
+        expect(pasted.every((shape) => shape.id !== line.id && shape.id !== area.id)).toBe(true);
+        expect((pasted[0] as LineShape).points).toEqual([{ x: 11, y: 7 }, { x: 13, y: 9, handleOut: { x: 1, y: 0 } }]);
+        // A copy of a hidden shape is shown; its settings come with it.
+        expect(pasted[1].hidden).toBeUndefined();
+        expect(pasted[1]).toMatchObject({ kind: "area", fill: area.fill, colour: area.colour });
+    });
+
+    it("puts copies from a group in a new group of their own", () => {
+        const shapes = [stroke("a", "Text 1", "Line 1"), stroke("b", "Text 1", "Line 2"), stroke("c", "Text 2", "Line 3")];
+        const pasted = pastedShapes(shapes, shapes, { x: 0, y: 0 });
+        expect(pasted.map((shape) => shape.group)).toEqual(["Text 3", "Text 3", "Text 4"]);
+        expect(pastedShapes([stroke("d", undefined, "Line 9")], shapes, { x: 0, y: 0 })[0].group).toBeUndefined();
+    });
+});
+
+describe("shapesCentre", () => {
+    it("is the middle of the box round them all", () => {
+        const a: LineShape = { ...stroke("a"), points: [{ x: 0, y: 0 }, { x: 2, y: 2 }] };
+        const b: LineShape = { ...stroke("b"), points: [{ x: 8, y: 4 }, { x: 10, y: 10 }] };
+        expect(shapesCentre([a, b])).toEqual({ x: 5, y: 5 });
+        expect(shapesCentre([])).toBeNull();
     });
 });

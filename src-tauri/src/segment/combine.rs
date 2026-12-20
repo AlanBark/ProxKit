@@ -154,8 +154,17 @@ fn reach(piece: &[f32], width: usize, height: usize, distance: f32) -> Option<Wi
 
 /// Adds `piece` to `selection`: what either has, and the gaps between them
 /// closed - only between them, so edges in line stay straight across the
-/// join. An empty selection becomes the piece.
+/// join. An empty selection becomes the piece. `Building::add` is this,
+/// remembering what was cut out.
+#[cfg(test)]
 pub fn add(selection: &mut [f32], piece: &[f32], width: usize, height: usize) {
+    join(selection, piece, width, height, None);
+}
+
+/// `add`, leaving the pixels in `cut` - cut out on purpose - out of the gaps
+/// and seams it closes.
+fn join(selection: &mut [f32], piece: &[f32], width: usize, height: usize, cut: Option<&[bool]>) {
+    let is_cut = |i: usize| cut.is_some_and(|cut| cut[i]);
     let Some(window) = reach(piece, width, height, JOIN) else { return };
     let (w, h) = (window.width(), window.height());
     let index = |x: usize, y: usize| (window.y0 + y) * width + window.x0 + x;
@@ -170,18 +179,25 @@ pub fn add(selection: &mut [f32], piece: &[f32], width: usize, height: usize) {
             let k = y * w + x;
             let i = index(x, y);
             // On a short way across from one to the other: in the gap between them.
-            if selection[i] <= 0.0 && between(to_selection[k], to_piece[k], JOIN) {
+            if selection[i] <= 0.0 && !is_cut(i) && between(to_selection[k], to_piece[k], JOIN) {
                 selection[i] = EDGE;
             }
         }
     }
-    fill_seams(selection, piece, &was_selected, width, window);
+    fill_seams(selection, piece, &was_selected, width, window, &is_cut);
 }
 
 /// Fills the holes adding a piece closed in between it and what was
 /// selected before - those touching both - where they are thin: nowhere
 /// further than `SEAM` from the selection.
-fn fill_seams(selection: &mut [f32], piece: &[f32], was_selected: &[bool], width: usize, window: Window) {
+fn fill_seams(
+    selection: &mut [f32],
+    piece: &[f32],
+    was_selected: &[bool],
+    width: usize,
+    window: Window,
+    is_cut: &dyn Fn(usize) -> bool,
+) {
     let (w, h) = (window.width(), window.height());
     let index = |x: usize, y: usize| (window.y0 + y) * width + window.x0 + x;
     let mut selected = Bitmap::new(w, h);
@@ -200,6 +216,10 @@ fn fill_seams(selection: &mut [f32], piece: &[f32], was_selected: &[bool], width
             hole.pixels.iter().any(|&(x, y)| [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)].iter().any(|&(nx, ny)| is(nx, ny)))
         };
         if !touches(&|x, y| was_selected[y * w + x]) || !touches(&|x, y| piece[index(x, y)] > 0.0) {
+            continue;
+        }
+        // Cut out on purpose: not a seam to close.
+        if hole.pixels.iter().any(|&(x, y)| is_cut(index(x, y))) {
             continue;
         }
         let way = to_selected.get_or_insert_with(|| nearest(|i| selection[i] > 0.0, width, window));
@@ -230,6 +250,64 @@ pub fn subtract(selection: &mut [f32], piece: &[f32], width: usize, height: usiz
             let i = (window.y0 + y) * width + window.x0 + x;
             if selection[i] > 0.0 && between(to_outside[k], to_piece[k], SLIVER) {
                 selection[i] = -EDGE;
+            }
+        }
+    }
+}
+
+/// A selection put together from pieces in turn, remembering what was cut
+/// out of it on purpose - so that neither joining later pieces to it nor
+/// filling its holes puts that back.
+pub struct Building {
+    pub field: Vec<f32>,
+    cut: Vec<bool>,
+    width: usize,
+    height: usize,
+}
+
+impl Building {
+    /// Nothing selected yet. Pieces' fields are finite everywhere, so after
+    /// the first is added none of this is left.
+    pub fn new(width: usize, height: usize) -> Building {
+        Building { field: vec![f32::NEG_INFINITY; width * height], cut: vec![false; width * height], width, height }
+    }
+
+    /// Adds `piece`, joining it on; what it covers is no longer cut out.
+    pub fn add(&mut self, piece: &[f32]) {
+        join(&mut self.field, piece, self.width, self.height, Some(&self.cut));
+        for (cut, &p) in self.cut.iter_mut().zip(piece) {
+            if p > 0.0 {
+                *cut = false;
+            }
+        }
+    }
+
+    /// Cuts `piece` out, and remembers what went: the piece, and any strip
+    /// left too thin beside it.
+    pub fn subtract(&mut self, piece: &[f32]) {
+        let was: Vec<bool> = self.field.iter().map(|&v| v > 0.0).collect();
+        subtract(&mut self.field, piece, self.width, self.height);
+        for (i, cut) in self.cut.iter_mut().enumerate() {
+            if piece[i] > 0.0 || (was[i] && self.field[i] <= 0.0) {
+                *cut = true;
+            }
+        }
+    }
+
+    /// Fills the holes in the selection - but not those cut out on purpose.
+    pub fn fill_holes(&mut self) {
+        let (width, height) = (self.width, self.height);
+        let mut selected = Bitmap::new(width, height);
+        for (i, &v) in self.field.iter().enumerate() {
+            selected.set(i % width, i / width, v > 0.0);
+        }
+        for hole in components(&selected, false) {
+            let open = hole.pixels.iter().any(|&(x, y)| x == 0 || y == 0 || x + 1 == width || y + 1 == height);
+            if open || hole.pixels.iter().any(|&(x, y)| self.cut[y * width + x]) {
+                continue;
+            }
+            for (x, y) in hole.pixels {
+                self.field[y * width + x] = EDGE;
             }
         }
     }
@@ -429,5 +507,40 @@ mod tests {
         let mut same = rect(30, 20, 60, 40);
         grow(&mut same, W, H, 0.0);
         assert_eq!(same, rect(30, 20, 60, 40));
+    }
+
+    #[test]
+    fn joining_a_piece_never_fills_back_what_was_cut_out() {
+        // A selection with its end cut off, then a piece added just past
+        // where it was: the gap between them is not closed over the cut.
+        let mut building = Building::new(W, H);
+        building.add(&rect(10, 10, 40, 50));
+        building.subtract(&rect(30, 10, 40, 50));
+        building.add(&rect(43, 10, 60, 50));
+        assert!(!is_in(&building.field, 35, 30), "what was cut off stays off");
+        // Without remembering the cut, the join fills it back in.
+        let mut plain = rect(10, 10, 40, 50);
+        subtract(&mut plain, &rect(30, 10, 40, 50), W, H);
+        add(&mut plain, &rect(43, 10, 60, 50), W, H);
+        assert!(is_in(&plain, 35, 30));
+        // Adding over the cut puts it back.
+        building.add(&rect(28, 10, 44, 50));
+        assert!(is_in(&building.field, 35, 30));
+    }
+
+    #[test]
+    fn fills_holes_but_not_those_cut_out_on_purpose() {
+        let mut ring = rect(10, 10, 60, 50);
+        for y in 20..30 {
+            for x in 20..30 {
+                ring[y * W + x] = -1.0;
+            }
+        }
+        let mut building = Building::new(W, H);
+        building.add(&ring);
+        building.subtract(&rect(40, 30, 50, 40));
+        building.fill_holes();
+        assert!(is_in(&building.field, 25, 25), "the hole the piece had is filled");
+        assert!(!is_in(&building.field, 45, 35), "the hole cut out stays");
     }
 }

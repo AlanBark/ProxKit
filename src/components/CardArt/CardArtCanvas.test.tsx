@@ -3,12 +3,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { CardArtCanvas } from "./CardArtCanvas";
 import { useCardArtStore, type CardArtTool } from "../../stores/cardArtStore";
+import { useMarqueeStore } from "../../stores/marqueeStore";
 import { useSmartSelectStore } from "../../stores/smartSelectStore";
 import { useTextReviewStore } from "../../stores/textReviewStore";
 import type { FoundText } from "../../types/generated/FoundText";
 import type { SmartSelection } from "../../types/generated/SmartSelection";
 import type { TracedText } from "../../types/generated/TracedText";
-import type { AreaShape, LineShape } from "../../utils/cardArt/types";
+import { createArea } from "../../utils/cardArt/shapes";
+import type { AreaShape, LineShape, Shape } from "../../utils/cardArt/types";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({
@@ -504,6 +506,39 @@ describe("CardArtCanvas", () => {
             expect(store().selectedIds).toEqual([]);
         });
 
+        it("boxes in areas it reaches into, and Shift-drags from an area to add more, for one background round them", () => {
+            const square = (x0: number, y0: number) => [
+                { x: x0, y: y0 }, { x: x0 + 10, y: y0 }, { x: x0 + 10, y: y0 + 10 }, { x: x0, y: y0 + 10 },
+            ];
+            const left = { ...createArea(square(5, 40), []), id: "left" };
+            const right = { ...createArea(square(30, 40), []), id: "right" };
+            const below = { ...createArea(square(30, 70), []), id: "below" };
+            act(() => store().commit(() => [left, right, below]));
+            const { svg, at } = setup();
+
+            // From outside them, a box reaching part way into two areas takes both.
+            fireEvent.pointerDown(svg, { ...at(1, 45), button: 0, pointerId: 1 });
+            fireEvent.pointerMove(svg, { ...at(20, 46), pointerId: 1 });
+            fireEvent.pointerMove(svg, { ...at(35, 46), pointerId: 1 });
+            fireEvent.pointerUp(svg, { ...at(35, 46), button: 0, pointerId: 1 });
+            expect(store().selectedIds).toEqual(["left", "right"]);
+
+            // Shift-dragging from an area boxes in more rather than moving it.
+            fireEvent.pointerDown(shapeAt(svg, "right"), { ...at(35, 45), button: 0, pointerId: 2, shiftKey: true });
+            fireEvent.pointerMove(svg, { ...at(36, 60), pointerId: 2, shiftKey: true });
+            fireEvent.pointerMove(svg, { ...at(38, 75), pointerId: 2, shiftKey: true });
+            fireEvent.pointerUp(svg, { ...at(38, 75), button: 0, pointerId: 2, shiftKey: true });
+            expect(store().selectedIds).toEqual(["left", "right", "below"]);
+            expect((store().shapes[1] as AreaShape).rings).toEqual(right.rings);
+
+            fireEvent.keyDown(svg, { key: "b" });
+            const background = store().shapes[0] as AreaShape;
+            expect(background.name).toBe("Background 1");
+            // The card, with a hole for each of the three.
+            expect(background.rings).toHaveLength(4);
+            expect(store().selectedId).toBe(background.id);
+        });
+
         it("draws lines as hairlines that stay the same width at any zoom", () => {
             const { svg } = setup();
             const path = svg.querySelector('[data-line-path="a"]')!;
@@ -516,8 +551,10 @@ describe("CardArtCanvas", () => {
             fireEvent.pointerDown(shapeAt(svg, "a"), { ...at(12, 20), button: 0, pointerId: 1 });
             fireEvent.pointerUp(svg, { ...at(12, 20), button: 0, pointerId: 1 });
             fireEvent.pointerDown(shapeAt(svg, "c"), { ...at(42, 20), button: 0, pointerId: 1, shiftKey: true });
+            fireEvent.pointerUp(svg, { ...at(42, 20), button: 0, pointerId: 1, shiftKey: true });
             expect(store().selectedIds).toEqual(["a", "c"]);
             fireEvent.pointerDown(shapeAt(svg, "a"), { ...at(12, 20), button: 0, pointerId: 1, shiftKey: true });
+            fireEvent.pointerUp(svg, { ...at(12, 20), button: 0, pointerId: 1, shiftKey: true });
             expect(store().selectedIds).toEqual(["c"]);
 
             fireEvent.keyDown(svg, { key: "a", ctrlKey: true });
@@ -646,6 +683,122 @@ describe("CardArtCanvas", () => {
             fireEvent.keyDown(svg, { key: "Escape" });
             expect(store().tool).toBe("text");
             expect(useTextReviewStore.getState().selected).toEqual([]);
+            fireEvent.keyDown(svg, { key: "Escape" });
+            expect(store().tool).toBe("select");
+        });
+    });
+
+    describe("copy and paste", () => {
+        const line = (name: string, x: number): LineShape => ({
+            id: crypto.randomUUID(), kind: "line", name, closed: false, points: [{ x, y: 10 }, { x: x + 4, y: 20 }],
+        });
+        const xs = (shape: Shape) => (shape as LineShape).points.map((p) => p.x);
+
+        it("pastes copied lines centred on the pointer, selected and ready to move", () => {
+            const original = line("Line 1", 10);
+            act(() => store().commit(() => [original]));
+            act(() => store().select(original.id));
+            const { svg, at } = setup();
+            fireEvent.keyDown(svg, { key: "c", ctrlKey: true });
+            fireEvent.pointerMove(svg, { ...at(40, 50), pointerId: 1 });
+            fireEvent.keyDown(svg, { key: "v", ctrlKey: true });
+
+            expect(store().shapes).toHaveLength(2);
+            const pasted = store().shapes[1] as LineShape;
+            expect(pasted.name).toBe("Line 2");
+            expect(pasted.points).toEqual([{ x: 38, y: 45 }, { x: 42, y: 55 }]);
+            expect(store().selectedIds).toEqual([pasted.id]);
+            // One undo step takes it back.
+            fireEvent.keyDown(svg, { key: "z", ctrlKey: true });
+            expect(store().shapes).toEqual([original]);
+        });
+
+        it("pastes in place with Ctrl+Shift+V, a step on each time away from the canvas, and cuts with Ctrl+X", () => {
+            const original = line("Line 1", 10);
+            act(() => store().commit(() => [original]));
+            act(() => store().select(original.id));
+            const { svg } = setup();
+            fireEvent.keyDown(svg, { key: "x", ctrlKey: true });
+            expect(store().shapes).toEqual([]);
+
+            fireEvent.keyDown(svg, { key: "V", ctrlKey: true, shiftKey: true });
+            expect(xs(store().shapes[0])).toEqual([10, 14]);
+            fireEvent.keyDown(svg, { key: "v", ctrlKey: true });
+            fireEvent.keyDown(svg, { key: "v", ctrlKey: true });
+            expect(store().shapes.map(xs)).toEqual([[10, 14], [12, 16], [14, 18]]);
+            expect(store().shapes.map((shape) => shape.name)).toEqual(["Line 1", "Line 2", "Line 3"]);
+        });
+    });
+
+    describe("marquee", () => {
+        const square = (x0: number, y0: number, x1: number, y1: number) => [
+            { x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 },
+        ];
+        const drag = (svg: SVGSVGElement, at: (x: number, y: number) => object, from: [number, number], to: [number, number], keys: object = {}) => {
+            fireEvent.pointerDown(svg, { ...at(...from), button: 0, pointerId: 1, ...keys });
+            fireEvent.pointerMove(svg, { ...at((from[0] + to[0]) / 2, (from[1] + to[1]) / 2), pointerId: 1, ...keys });
+            fireEvent.pointerMove(svg, { ...at(...to), pointerId: 1, ...keys });
+            fireEvent.pointerUp(svg, { ...at(...to), button: 0, pointerId: 1, ...keys });
+        };
+        const region = (svg: SVGSVGElement) => svg.querySelector("[data-testid='marquee-region'] path");
+
+        beforeEach(() => useMarqueeStore.getState().clear());
+
+        it("cuts the part of an area boxed out of it with Delete, as one undo step", async () => {
+            const area = { ...createArea(square(0, 0, 30, 30), []), name: "Area 1" };
+            act(() => store().commit(() => [area]));
+            const { svg, at } = setup();
+            fireEvent.keyDown(svg, { key: "m" });
+            expect(store().tool).toBe("marquee");
+
+            // Starting on the area boxes it - the area does not move.
+            drag(svg, at, [20, -5], [40, 40]);
+            expect(store().shapes).toEqual([area]);
+            expect(region(svg)).not.toBeNull();
+            expect(screen.getByRole("button", { name: /Cut from Area 1/ }).hasAttribute("disabled")).toBe(false);
+
+            fireEvent.keyDown(svg, { key: "Delete" });
+            await waitFor(() => expect(store().shapes[0]).not.toEqual(area));
+            const left = store().shapes[0] as AreaShape;
+            expect(left.id).toBe(area.id);
+            expect(Math.max(...left.rings[0].map((v) => v.x))).toBeCloseTo(20);
+            expect(store().selectedId).toBe(area.id);
+            expect(region(svg)).toBeNull();
+
+            fireEvent.keyDown(svg, { key: "z", ctrlKey: true });
+            expect(store().shapes).toEqual([area]);
+        });
+
+        it("adds boxes with Shift, takes them away with Alt, and takes back the last with Backspace", () => {
+            const { svg, at } = setup();
+            useTool("marquee");
+            drag(svg, at, [5, 5], [15, 15]);
+            drag(svg, at, [30, 5], [40, 15], { shiftKey: true });
+            expect(useMarqueeStore.getState().rings).toHaveLength(2);
+            drag(svg, at, [7, 7], [12, 12], { altKey: true });
+            expect(useMarqueeStore.getState().rings).toHaveLength(3);
+            fireEvent.keyDown(svg, { key: "Backspace" });
+            expect(useMarqueeStore.getState().rings).toHaveLength(2);
+            // A plain click drops the region.
+            fireEvent.pointerDown(svg, { ...at(50, 50), button: 0, pointerId: 1 });
+            fireEvent.pointerUp(svg, { ...at(50, 50), button: 0, pointerId: 1 });
+            expect(useMarqueeStore.getState().rings).toEqual([]);
+        });
+
+        it("makes the region an area with Enter, and Escape clears it, then stops", () => {
+            const { svg, at } = setup();
+            useTool("marquee");
+            drag(svg, at, [5, 5], [15, 25]);
+            fireEvent.keyDown(svg, { key: "Enter" });
+            expect(store().shapes).toHaveLength(1);
+            const made = store().shapes[0] as AreaShape;
+            expect(made.rings[0].map((v) => [v.x, v.y]).sort()).toEqual([[15, 25], [15, 5], [5, 25], [5, 5]].sort());
+            expect(store().selectedId).toBe(made.id);
+
+            drag(svg, at, [5, 5], [15, 15]);
+            fireEvent.keyDown(svg, { key: "Escape" });
+            expect(useMarqueeStore.getState().rings).toEqual([]);
+            expect(store().tool).toBe("marquee");
             fireEvent.keyDown(svg, { key: "Escape" });
             expect(store().tool).toBe("select");
         });
@@ -846,6 +999,54 @@ describe("CardArtCanvas", () => {
 
             fireEvent.keyDown(svg, { key: "z", ctrlKey: true });
             expect((store().shapes[0] as AreaShape).rings).toEqual(made.rings);
+        });
+
+        it("counts a click that wobbles a little, as a hand does", async () => {
+            act(() => store().setImage({ kind: "path", path: PATH }));
+            const { svg, at } = setup();
+            useTool("smart");
+            await waitFor(() => expect(callsTo("prepare_object_select")).toHaveLength(1));
+            const { scale } = viewOf(svg);
+            // Eight screen pixels between press and release.
+            fireEvent.pointerDown(svg, { ...at(20, 20), button: 0, pointerId: 1, altKey: false, shiftKey: true });
+            fireEvent.pointerMove(svg, { ...at(20 + 8 / scale, 20), pointerId: 1, shiftKey: true });
+            fireEvent.pointerUp(svg, { ...at(20 + 8 / scale, 20), button: 0, pointerId: 1, shiftKey: true });
+            expect(useSmartSelectStore.getState().pieces).toHaveLength(1);
+        });
+
+        it("cuts the object Alt-clicked out of the area under it when nothing is selected", async () => {
+            // The object under the pointer: the left half of the area, 7 to 12 mm across.
+            const HALF: SmartSelection = {
+                ...SQUARE,
+                rings: [[
+                    { x: 50, y: 50, handleIn: null, handleOut: null, smooth: false },
+                    { x: 150, y: 50, handleIn: null, handleOut: null, smooth: false },
+                    { x: 150, y: 250, handleIn: null, handleOut: null, smooth: false },
+                    { x: 50, y: 250, handleIn: null, handleOut: null, smooth: false },
+                ]],
+            };
+            const square = [{ x: 7, y: 7 }, { x: 17, y: 7 }, { x: 17, y: 17 }, { x: 7, y: 17 }];
+            const area = { ...createArea(square, []), name: "Area 1" };
+            act(() => store().commit(() => [area]));
+            act(() => store().setImage({ kind: "path", path: PATH }));
+            invoke.mockImplementation(async (command: string) => {
+                if (command === "select_object") return HALF;
+                return true;
+            });
+            const { svg, at } = setup();
+            useTool("smart");
+            await waitFor(() => expect(callsTo("prepare_object_select")).toHaveLength(1));
+            const preview = () => svg.querySelector("[data-testid='smart-preview']");
+
+            // Over the area with Alt held: the red preview of what goes.
+            fireEvent.pointerMove(svg, { ...at(9, 12), pointerId: 1, altKey: true });
+            await waitFor(() => expect(preview()).not.toBeNull());
+            fireEvent.pointerDown(svg, { ...at(9, 12), button: 0, pointerId: 1, altKey: true });
+            fireEvent.pointerUp(svg, { ...at(9, 12), button: 0, pointerId: 1, altKey: true });
+            await waitFor(() => expect((store().shapes[0] as AreaShape).rings[0]).not.toEqual(area.rings[0]));
+            const xs = (store().shapes[0] as AreaShape).rings[0].map((v) => v.x);
+            expect(Math.min(...xs)).toBeGreaterThan(11.9);
+            expect(useSmartSelectStore.getState().pieces).toEqual([]);
         });
 
         it("takes back the last click with Backspace", async () => {

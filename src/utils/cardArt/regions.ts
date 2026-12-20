@@ -4,8 +4,8 @@ import {
 import { CARD_DIMENSIONS } from "../../types/card";
 import { MTG_CORNER_RADIUS } from "../pdf/dxfGenerator";
 import { CARD_POLYGON } from "./card";
-import { curvePath, makeVertex, roundPoint } from "./geometry";
-import type { AreaShape, Point, Vertex } from "./types";
+import { curvePath, makeVertex, roundPoint, shapesInside } from "./geometry";
+import type { AreaShape, Point, Shape, Vertex } from "./types";
 
 /**
  * Regions of the card worked on as polygons, by Clipper2 (Angus Johnson's
@@ -94,6 +94,46 @@ export function anyOverlap(areas: AreaShape[]): boolean {
 /** Whether the area overlaps what `rings` enclose, filled even-odd. */
 export function overlapsRings(area: AreaShape, rings: Vertex[][]): boolean {
     return overlap(areaRegion(area), regionOf(rings.map((ring) => curvePath(ring, true))));
+}
+
+/**
+ * The shapes a box between `a` and `b` takes in: every area it reaches into -
+ * areas are often too big to box whole - and lines wholly inside it, so a box
+ * round stray strokes takes just them.
+ */
+export function shapesInBox(shapes: Shape[], a: Point, b: Point): string[] {
+    const lines = new Set(shapesInside(shapes.filter((shape) => shape.kind === "line"), a, b));
+    const box = regionOf([[a, { x: b.x, y: a.y }, b, { x: a.x, y: b.y }]]);
+    return shapes
+        .filter((shape) => (shape.kind === "area" ? overlap(areaRegion(shape), box) : lines.has(shape.id)))
+        .map((shape) => shape.id);
+}
+
+/** A box on the card, by two opposite corners, added to a region or taken away. */
+export interface RegionBox {
+    a: Point;
+    b: Point;
+    subtract: boolean;
+}
+
+/**
+ * The region `boxes` make, in turn - each added, or taken away - as rings of
+ * corners: each piece's outside and its holes, to fill even-odd.
+ */
+export function boxRings(boxes: readonly RegionBox[]): Vertex[][] {
+    let region: Paths64 = [];
+    for (const { a, b, subtract } of boxes) {
+        if (Math.abs(b.x - a.x) * Math.abs(b.y - a.y) < TOUCHING_MM2) continue;
+        // Always the same way round, whichever way it was dragged: under the
+        // non-zero rule a box going the other way would cancel the overlap.
+        const [x0, x1] = [Math.min(a.x, b.x), Math.max(a.x, b.x)];
+        const [y0, y1] = [Math.min(a.y, b.y), Math.max(a.y, b.y)];
+        const corners = toClipper([{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }]);
+        region = subtract
+            ? Clipper.difference(region, [corners], FillRule.NonZero)
+            : Clipper.union([...region, corners], FillRule.NonZero);
+    }
+    return region.map((path) => fromClipper(path).map((p) => makeVertex(roundPoint(p))));
 }
 
 /**

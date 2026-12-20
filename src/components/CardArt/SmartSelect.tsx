@@ -1,12 +1,13 @@
 import { memo } from "react";
 import { Button, NumberInput, Progress, Spinner, Switch, Tooltip } from "@heroui/react";
-import { Download, Minus, Plus, Scissors } from "lucide-react";
+import { Download, Minus, Plus } from "lucide-react";
 import {
     MAX_SELECT_DEVIATION, MAX_TOLERANCE, MIN_SELECT_DEVIATION, shownHover, useSmartSelectStore, type ClickKind, type HoverPreview,
 } from "../../stores/smartSelectStore";
 import { curveData } from "../../utils/cardArt/geometry";
 import { OBJECT_MODELS, type ObjectModel, type ObjectPieceOnCard, type WandClickOnCard } from "../../utils/cardArt/smartSelect";
 import type { Vertex } from "../../utils/cardArt/types";
+import { CUT_TARGETS_NOTE, MarchingAnts, SelectionActions } from "./SelectionParts";
 import { Tip } from "./Tip";
 
 /** Clicks on the object, or adding to the selection; and off it, or taking away. */
@@ -33,7 +34,6 @@ export const SmartSelectionLayer = memo(function SmartSelectionLayer({ rings, pi
     /** Screen pixels per mm, to keep the click marks one size. */
     scale: number;
 }) {
-    const d = rings.map((ring) => curveData(ring, true)).join("");
     const preview = hover ? hover.rings.map((ring) => curveData(ring, true)).join("") : "";
     const r = CLICK_RADIUS / scale;
     const clicks = [
@@ -42,14 +42,7 @@ export const SmartSelectionLayer = memo(function SmartSelectionLayer({ rings, pi
     ];
     return (
         <g pointerEvents="none" data-testid="smart-selection">
-            {d && (
-                <>
-                    <path d={d} fill="#ffffff" fillOpacity={0.18} fillRule="evenodd" stroke="#000000" strokeWidth={1} vectorEffect="non-scaling-stroke" />
-                    <path d={d} fill="none" stroke="#ffffff" strokeWidth={1} strokeDasharray="4 4" vectorEffect="non-scaling-stroke">
-                        <animate attributeName="stroke-dashoffset" from="0" to="8" dur="0.8s" repeatCount="indefinite" />
-                    </path>
-                </>
-            )}
+            <MarchingAnts rings={rings} />
             {preview && (
                 <path
                     data-testid="smart-preview"
@@ -80,12 +73,6 @@ export const SmartSelectionLayer = memo(function SmartSelectionLayer({ rings, pi
 
 function percent(fraction: number): string {
     return `${Math.round(fraction * 100)}%`;
-}
-
-/** What the cut button says it cuts: the area by name, or how many. */
-function cutLabel(areas: string[]): string {
-    if (areas.length === 1) return `Cut from ${areas[0]}`;
-    return areas.length > 1 ? `Cut from ${areas.length} areas` : "Cut from area";
 }
 
 /**
@@ -135,8 +122,8 @@ export function SmartSelectBar({ onMakeArea, cutFrom, onCut, onClose }: {
     const working = busy || (mode === "object" && preparing);
     const about = OBJECT_MODELS[objectModel];
     const hint = mode === "object"
-        ? "Point at an object to see what a click takes, then click. Shift adds, Alt cuts out; [ and ] change the size. Enter makes an area; Delete cuts it out of the area under it."
-        : "Point at a colour to see what a click takes, then click. Shift adds, Alt cuts out. Enter makes an area; Delete cuts it out of the area under it.";
+        ? "Point at an object to see what a click takes, then click. Shift adds, Alt cuts out; [ and ] change the size. Enter makes an area; Delete cuts it out of the area under it - as does an Alt-click with nothing selected."
+        : "Point at a colour to see what a click takes, then click. Shift adds, Alt cuts out. Enter makes an area; Delete cuts it out of the area under it - as does an Alt-click with nothing selected.";
     // SAM 2.1 without a graphics card reads each card in seconds, not a third of one.
     const slow = mode === "object" && objectModel === "sam21Large" && onGpu === false;
 
@@ -297,43 +284,15 @@ export function SmartSelectBar({ onMakeArea, cutFrom, onCut, onClose }: {
                 </Tooltip>
 
                 {working && <Spinner size="sm" className="px-1" aria-label="Working" />}
-                <Tooltip content={<Tip name="Make area" keys="Enter" />} placement="bottom" delay={400}>
-                    <span className="flex">
-                        <Button size="sm" radius="sm" color="primary" isDisabled={!hasSelection} onPress={onMakeArea}>
-                            Make area
-                        </Button>
-                    </span>
-                </Tooltip>
-                <Tooltip
-                    content={
-                        <Tip
-                            name="Cut from area"
-                            keys="Delete"
-                            note="Takes the selection out of the selected area - or, if it is not over a selected area, the area on top under it. It cuts a little past the selection, so no thin strip is left where both follow one edge."
-                        />
-                    }
-                    placement="bottom"
-                    delay={400}
-                >
-                    <span className="flex">
-                        <Button
-                            size="sm"
-                            radius="sm"
-                            color="danger"
-                            variant="flat"
-                            isDisabled={!hasSelection || cutFrom.length === 0}
-                            onPress={onCut}
-                            startContent={<Scissors className="w-4 h-4 shrink-0" />}
-                        >
-                            <span className="truncate max-w-40">{cutLabel(cutFrom)}</span>
-                        </Button>
-                    </span>
-                </Tooltip>
-                <Tooltip content={<Tip name={hasSelection ? "Clear" : "Done"} keys="Esc" />} placement="bottom" delay={400}>
-                    <Button size="sm" radius="sm" variant="light" onPress={hasSelection ? clear : onClose}>
-                        {hasSelection ? "Clear" : "Done"}
-                    </Button>
-                </Tooltip>
+                <SelectionActions
+                    hasSelection={hasSelection}
+                    onMakeArea={onMakeArea}
+                    cutFrom={cutFrom}
+                    cutNote={`Takes the selection out of ${CUT_TARGETS_NOTE}. It cuts a little past the selection, so no thin strip is left where both follow one edge.`}
+                    onCut={onCut}
+                    onClear={clear}
+                    onClose={onClose}
+                />
             </div>
             <p className="px-2 pb-1 text-xs opacity-60">
                 {mode === "object" && objectReady && preparing ? "Reading the card. Clicks work once it has." : hint}

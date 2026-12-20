@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { Box } from "../Box";
 import { SaveProjectModal } from "../Settings/SaveProjectModal";
+import { LayersPanel } from "./LayersPanel";
 import { MPCFillImageModal } from "./MPCFillImageModal";
 import { ShapeProperties } from "./ShapeProperties";
 import { textStyles } from "../../theme/classNames";
@@ -353,6 +354,10 @@ export function CardArtSidebar({ saveState }: { saveState: SaveState }) {
 
             <Box title="Card">
                 <CardImagePanel />
+            </Box>
+
+            <Box title="Layers">
+                <LayersPanel />
             </Box>
 
             {selected && (

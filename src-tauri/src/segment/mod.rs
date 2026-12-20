@@ -300,31 +300,32 @@ fn piece_candidates(
     Ok(candidates)
 }
 
-/// A selection begun: nothing in it. Pieces' fields are finite everywhere,
-/// so after the first is added none of this is left.
-fn nothing(width: usize, height: usize) -> Vec<f32> {
-    vec![f32::NEG_INFINITY; width * height]
-}
+use combine::Building;
 
 /// How a selection's edges are traced.
 #[derive(Clone, Copy, Debug)]
 pub struct EdgeSettings {
     /// How far edges may stray from the masks', as a fraction of the image's width.
     pub deviation: f32,
-    /// Whether holes are kept, rather than filled in.
+    /// Whether holes are kept, rather than filled in. Holes cut out on
+    /// purpose, by Alt-clicks, are kept either way.
     pub holes: bool,
     /// How far out to grow the selection first, as a fraction of the image's width.
     pub grow: f32,
 }
 
-/// The edges round a selection's field, in the original image's pixels.
-fn edges(mut field: Vec<f32>, working: &Working, settings: EdgeSettings) -> Result<Vec<Vec<StrokePoint>>, String> {
+/// The edges round a selection, in the original image's pixels.
+fn edges(mut selection: Building, working: &Working, settings: EdgeSettings) -> Result<Vec<Vec<StrokePoint>>, String> {
+    if !settings.holes {
+        selection.fill_holes();
+    }
+    let mut field = selection.field;
     // Never added to: out, by a finite amount, for tracing.
     field.iter_mut().filter(|v| v.is_infinite()).for_each(|v| *v = -1.0);
     let (width, height) = working.size();
     combine::grow(&mut field, width, height, settings.grow.max(0.0) * width as f32);
-    let EdgeSettings { deviation, holes, .. } = settings;
-    let settings = OutlineSettings { min_area: MIN_AREA, deviation: deviation * width as f32, holes };
+    // Whatever holes are left are wanted.
+    let settings = OutlineSettings { min_area: MIN_AREA, deviation: settings.deviation * width as f32, holes: true };
     Ok(to_image(outline(&field, width, height, 0.0, &settings)?, working))
 }
 
@@ -349,7 +350,7 @@ pub fn select_object(
     let (key, working) = working(path)?;
     let reading = reading(&finder, &key, path, &working)?;
     let (width, height) = working.size();
-    let mut selection = nothing(width, height);
+    let mut selection = Building::new(width, height);
     let (mut candidates, mut chosen) = (0, 0);
     for piece in pieces {
         let offered = piece_candidates(&finder, &key, &working, &reading, piece.point, preview)?;
@@ -357,9 +358,9 @@ pub fn select_object(
         let Some(pick) = piece.size.filter(|&i| i < offered.len()).or(best) else { continue };
         let field = offered[pick].field(&working);
         if piece.subtract {
-            combine::subtract(&mut selection, &field, width, height);
+            selection.subtract(&field);
         } else {
-            combine::add(&mut selection, &field, width, height);
+            selection.add(&field);
         }
         (candidates, chosen) = (offered.len(), pick);
     }
@@ -379,16 +380,16 @@ pub fn select_object(
 pub fn select_colour(path: &str, seeds: &[Seed], tolerance: f32, contiguous: bool, edges: EdgeSettings) -> Result<Selection, String> {
     let (_, working) = working(path)?;
     let (width, height) = working.size();
-    let mut selection = nothing(width, height);
+    let mut selection = Building::new(width, height);
     for seed in seeds {
         let [x, y] = working.at([seed.x, seed.y]);
         let Some(picked) = wand::pick(&working.image, x, y, tolerance.clamp(0.0, 255.0), contiguous) else { continue };
         // Softened, its edge where it crosses 0.
         let field: Vec<f32> = soften(&picked).into_iter().map(|v| v - 0.5).collect();
         if seed.subtract {
-            combine::subtract(&mut selection, &field, width, height);
+            selection.subtract(&field);
         } else {
-            combine::add(&mut selection, &field, width, height);
+            selection.add(&field);
         }
     }
     let rings = self::edges(selection, &working, edges)?;
@@ -461,6 +462,35 @@ mod tests {
         let near = |v: f32, want: f32| (v - want).abs() < 1.5;
         assert!(near(left, 50.0) && near(right, 580.0), "{left} {right}");
         assert!(near(top, 510.0) && near(bottom, 830.0), "{top} {bottom}");
+    }
+
+    #[test]
+    fn fill_holes_keeps_the_holes_alt_clicks_cut() {
+        // A light box with a dark square in it, and a red square in that.
+        let path = std::env::temp_dir().join(format!("proxkit-wand-holes-{}.png", std::process::id()));
+        RgbImage::from_fn(600, 800, |x, y| {
+            let inside = |a: u32, b: u32| (a..b).contains(&x) && (a..b).contains(&y);
+            if inside(250, 350) {
+                Rgb([200, 30, 30])
+            } else if inside(150, 450) {
+                Rgb([30, 30, 30])
+            } else if inside(100, 500) {
+                Rgb([235, 230, 220])
+            } else {
+                Rgb([30, 120, 30])
+            }
+        })
+        .save(&path)
+        .unwrap();
+        let at = |x: f32, y: f32, subtract: bool| Seed { x: x / 600.0, y: y / 800.0, subtract };
+        let filled = EdgeSettings { holes: false, ..traced(1.0 / 600.0) };
+        // The light box with its holes filled in: one ring.
+        let plain = select_colour(path.to_str().unwrap(), &[at(120.0, 120.0, false)], 32.0, true, filled).unwrap();
+        // Then the red square cut out on purpose: kept as a hole.
+        let cut = select_colour(path.to_str().unwrap(), &[at(120.0, 120.0, false), at(300.0, 300.0, true)], 32.0, true, filled).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(plain.rings.len(), 1);
+        assert_eq!(cut.rings.len(), 2, "the box, and the hole cut in it");
     }
 
     #[test]
@@ -616,12 +646,12 @@ mod tests {
             let (key, working) = working(&card).unwrap();
             let reading = reading(&finder, &key, &card, &working).unwrap();
             let (ww, wh) = working.size();
-            let mut laid = nothing(ww, wh);
+            let mut laid = Building::new(ww, wh);
             for p in &pieces {
                 let offered = piece_candidates(&finder, &key, &working, &reading, p.point, false).unwrap();
                 let best = offered.iter().enumerate().max_by(|a, b| a.1.score.total_cmp(&b.1.score)).unwrap().0;
                 let pick = p.size.filter(|&i| i < offered.len()).unwrap_or(best);
-                for (s, f) in laid.iter_mut().zip(offered[pick].field(&working)) {
+                for (s, f) in laid.field.iter_mut().zip(offered[pick].field(&working)) {
                     *s = s.max(f);
                 }
             }

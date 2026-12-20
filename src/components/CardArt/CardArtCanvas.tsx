@@ -2,10 +2,12 @@ import { Fragment, memo, useEffect, useLayoutEffect, useMemo, useRef, useState }
 import type { PointerEvent as ReactPointerEvent, MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { Button, Tooltip } from "@heroui/react";
 import {
-    Contrast, Eye, Hand, Maximize, MousePointer2, PenLine, Pentagon, Redo2, ScanText, Scissors, Undo2, WandSparkles, ZoomIn,
-    ZoomOut,
+    Contrast, Eye, Hand, Maximize, MousePointer2, PenLine, Pentagon, Redo2, ScanText, Scissors, SquareDashed, Undo2, WandSparkles,
+    ZoomIn, ZoomOut,
 } from "lucide-react";
 import { useCardArtStore, type CardArtTool } from "../../stores/cardArtStore";
+import { useMarqueeStore } from "../../stores/marqueeStore";
+import { duplicateSelection, groupSelection, stepSelection, ungroupSelection } from "../../stores/layerCommands";
 import { shownHover, useSmartSelectStore, type ClickKind } from "../../stores/smartSelectStore";
 import { useTextReviewStore } from "../../stores/textReviewStore";
 import { CARD_DIMENSIONS } from "../../types/card";
@@ -13,19 +15,23 @@ import { MTG_CORNER_RADIUS } from "../../utils/pdf/dxfGenerator";
 import { toDisplayUrl } from "../../utils/imageSource";
 import { tracedLines, wordsInRect } from "../../utils/cardArt/cardText";
 import { cutAreas, cutTargets, withCuts } from "../../utils/cardArt/cut";
+import { MarqueeBar } from "./MarqueeSelect";
+import { MarchingAnts } from "./SelectionParts";
 import { SmartSelectBar, SmartSelectionLayer } from "./SmartSelect";
 import { TextReviewBar, TextWordsLayer } from "./TextReview";
 import { Tip } from "./Tip";
 import {
     addHole, curveData, distance, handlePoint, isClosed, isValidVertex, makeVertex, moveHandle, moveVertex,
     nearestSegment, pullHandles, pullVertexHandles, removeVertex, roundPoint, setVertexSmooth, shapeData, shapePaths,
-    shapeRings, shapesInside, splitSegment, translateShape,
+    shapeRings, splitSegment, translateShape,
 } from "../../utils/cardArt/geometry";
 import { areaFillPaths, areasAbove } from "../../utils/cardArt/patterns";
+import { shapesInBox } from "../../utils/cardArt/regions";
 import { AREA_COLOURS, LINE_COLOUR, areaColours } from "../../utils/cardArt/shapes";
 import { adjustmentMatrix, changesImage, matrixValues } from "../../utils/cardArt/adjust";
 import { adjustingAreas } from "../../utils/cardArt/renderImage";
-import { createArea, createLine } from "../../utils/cardArt/shapes";
+import { createArea, createLine, pastedShapes, shapesCentre } from "../../utils/cardArt/shapes";
+import { copiedShapes, copyShapes, countPaste } from "../../utils/cardArt/clipboard";
 import {
     MIN_AREA_POINTS, MIN_LINE_POINTS, type AreaShape, type HandleSide, type Point, type Shape, type Vertex, type VertexRef,
 } from "../../utils/cardArt/types";
@@ -48,6 +54,12 @@ const HANDLE_RADIUS = 5;
 const CLOSE_RADIUS = 8;
 const INSERT_RADIUS = 10;
 const DRAG_THRESHOLD = 3;
+/**
+ * How far, in screen pixels, a smart select click may wobble and still be a
+ * click. It has nothing to drag, so it can be forgiving - more so than the
+ * pen tool, where a drag pulls out handles.
+ */
+const CLICK_SLOP = 12;
 /**
  * Width areas' fills and outlines are previewed at, in mm. Roughly a fine pen,
  * so spacing that looks dark here comes out dark on the card.
@@ -137,6 +149,19 @@ type Drag =
         startY: number;
         /** Shift adds what it takes in to the selection rather than replacing it. */
         adding: boolean;
+        /** The shape it started on with Shift held: picked out or dropped if this is only a click. */
+        toggles?: string;
+        moved: boolean;
+    }
+    | {
+        /** A box of the marquee, added to the region, taken from it or starting it again. */
+        kind: "region";
+        pointerId: number;
+        startPoint: Point;
+        startX: number;
+        startY: number;
+        /** What the box does: from the keys held as it started. */
+        click: ClickKind;
         moved: boolean;
     }
     | {
@@ -171,6 +196,7 @@ const TOOL_KEYS: Record<string, CardArtTool> = {
     l: "line",
     h: "pan",
     w: "smart",
+    m: "marquee",
 };
 
 /** What a smart select click does with these keys held: Alt cuts out, Shift adds, else it starts again. */
@@ -239,6 +265,9 @@ function adjustedLayers(shapes: Shape[]): AdjustedLayer[] {
         };
     });
 }
+
+/** How far each paste made away from the pointer goes on from the last, in mm. */
+const PASTE_STEP = 2;
 
 /** Elements whose keys belong to them, not to the canvas. */
 const OWNS_KEYS = "input, textarea, select, [contenteditable='true'], [role='dialog'], [role='listbox'], [role='menu']";
@@ -712,6 +741,13 @@ export function CardArtCanvas() {
     const undoSmartClick = useSmartSelectStore((s) => s.undoClick);
     const pickSmart = useSmartSelectStore((s) => s.pick);
     const clearSmart = useSmartSelectStore((s) => s.clear);
+    // Where the pointer last was over the canvas, in card mm, for pasting there.
+    const pointerAt = useRef<Point | null>(null);
+    const marqueeRings = useMarqueeStore((s) => s.rings);
+    const marqueeBoxes = useMarqueeStore((s) => s.boxes);
+    const dragMarquee = useMarqueeStore((s) => s.drag);
+    const undoMarqueeBox = useMarqueeStore((s) => s.undoBox);
+    const clearMarquee = useMarqueeStore((s) => s.clear);
     const smartStarted = smartPieces.length > 0 || smartSeeds.length > 0;
     // What a click would do with the keys held now, for the preview's colour.
     const smartKind = useSmartSelectStore((s) => s.kind);
@@ -778,6 +814,10 @@ export function CardArtCanvas() {
         if (tool !== "smart") closeSmart();
     }, [tool, closeSmart]);
     useEffect(() => closeSmart, [closeSmart]);
+    // The marquee's region goes with the tool.
+    useEffect(() => {
+        if (tool !== "marquee") clearMarquee();
+    }, [tool, clearMarquee]);
 
     /** The selection as a new area, selected. The tool stays on for the next. */
     const makeSmartArea = () => {
@@ -788,27 +828,103 @@ export function CardArtCanvas() {
         select(area.id);
     };
 
-    // The areas the selection would be cut out of.
+    // The areas the smart selection, or the marquee's region, would be cut out of.
     const smartTargets = useMemo(
         () => (tool === "smart" ? cutTargets(shapes, selectedIds, smartRings) : []),
         [tool, shapes, selectedIds, smartRings]
     );
+    const marqueeTargets = useMemo(
+        () => (tool === "marquee" ? cutTargets(shapes, selectedIds, marqueeRings) : []),
+        [tool, shapes, selectedIds, marqueeRings]
+    );
+
+    /** The areas a region would be cut out of, as the shapes are now. */
+    const targetsNow = (rings: Vertex[][]) => {
+        const { shapes: now, selectedIds: chosen } = useCardArtStore.getState();
+        return cutTargets(now, chosen, rings);
+    };
+
+    /** Cuts `cut` out of `targets`, and selects what is left of them. One undo step. */
+    const cutOut = async (targets: AreaShape[], cut: Vertex[][]) => {
+        const left = await cutAreas(targets, cut);
+        commit((list) => withCuts(list, left));
+        const kept = useCardArtStore.getState().shapes.filter((shape) => left.has(shape.id));
+        selectShapes(kept.map((shape) => shape.id));
+    };
 
     /**
-     * Cuts the selection out of the areas under it, as Delete clears a
-     * selection in Photoshop, and selects what is left of them. One undo step.
+     * Cuts the smart selection out of the areas under it, as Delete clears a
+     * selection in Photoshop - a little past its edge, so no strip is left.
      */
     const cutSmartSelection = async () => {
-        const { shapes: now, selectedIds: chosen } = useCardArtStore.getState();
-        const targets = cutTargets(now, chosen, useSmartSelectStore.getState().rings);
+        const targets = targetsNow(useSmartSelectStore.getState().rings);
         if (targets.length === 0) return;
         const cut = await useSmartSelectStore.getState().cutShape();
         if (!cut) return;
-        const left = await cutAreas(targets, cut);
-        commit((list) => withCuts(list, left));
+        await cutOut(targets, cut);
         clearSmart();
-        const kept = useCardArtStore.getState().shapes.filter((shape) => left.has(shape.id));
-        selectShapes(kept.map((shape) => shape.id));
+    };
+
+    /**
+     * An Alt-click with nothing selected: cuts the object clicked out of the
+     * area under it, a little past its edge, as Delete would once selected.
+     */
+    const cutObjectAt = async (point: Point) => {
+        const cut = await useSmartSelectStore.getState().cutShapeAt(point);
+        if (!cut) return;
+        const targets = targetsNow(cut);
+        if (targets.length > 0) await cutOut(targets, cut);
+    };
+
+    // With nothing selected, Alt previews what a click would cut out of the
+    // area under it - only where there is an area to cut.
+    const altCutTargets = useMemo(
+        () => (tool === "smart" && !smartStarted && smartKind === "subtract" && shownSmartHover
+            ? cutTargets(shapes, selectedIds, shownSmartHover.rings)
+            : []),
+        [tool, smartStarted, smartKind, shownSmartHover, shapes, selectedIds]
+    );
+    const smartPreview = !smartStarted && smartKind === "subtract" && altCutTargets.length === 0 ? null : shownSmartHover;
+
+    /** Cuts the marquee's region out of the areas under it, exactly as boxed. */
+    const cutMarquee = async () => {
+        const rings = useMarqueeStore.getState().rings;
+        const targets = targetsNow(rings);
+        if (targets.length === 0) return;
+        await cutOut(targets, rings);
+        clearMarquee();
+    };
+
+    /**
+     * Pastes the shapes last copied, selected, ready to move: centred on the
+     * pointer if it is over the canvas, otherwise a step on from the last
+     * paste - or, `inPlace`, just where they were.
+     */
+    const paste = (inPlace: boolean) => {
+        const copied = copiedShapes();
+        if (copied.length === 0) return;
+        let offset = { x: 0, y: 0 };
+        const centre = shapesCentre(copied);
+        if (!inPlace && centre && pointerAt.current) {
+            offset = { x: pointerAt.current.x - centre.x, y: pointerAt.current.y - centre.y };
+        } else if (!inPlace) {
+            const step = countPaste() * PASTE_STEP;
+            offset = { x: step, y: step };
+        }
+        const pasted = pastedShapes(copied, useCardArtStore.getState().shapes, offset);
+        commit((list) => [...list, ...pasted]);
+        if (tool !== "select") setTool("select");
+        setVertex(null);
+        selectShapes(pasted.map((shape) => shape.id));
+    };
+
+    /** The marquee's region as a new area, selected. The tool stays on for the next. */
+    const makeMarqueeArea = () => {
+        const rings = useMarqueeStore.getState().take();
+        if (!rings) return;
+        const area: AreaShape = { ...createArea(rings[0], useCardArtStore.getState().shapes), rings };
+        commit((list) => [...list, area]);
+        select(area.id);
     };
 
     /** Finds the words on the card, to choose which to trace. */
@@ -961,6 +1077,8 @@ export function CardArtCanvas() {
             // Keys that would also press a focused button only act once the
             // canvas, or nothing in particular, has focus.
             const onCanvas = !target || target === document.body || !!svgRef.current?.contains(target);
+            // The layers list picks out shapes for the canvas's keys too.
+            const inLayers = !!target?.closest("[data-canvas-keys]");
             const key = event.key;
             const mod = event.ctrlKey || event.metaKey;
 
@@ -974,6 +1092,8 @@ export function CardArtCanvas() {
                     setDraft({ tool, points: draftPoints.slice(0, -1) });
                 } else if (tool === "smart" && smartStarted && !event.shiftKey) {
                     undoSmartClick();
+                } else if (tool === "marquee" && marqueeBoxes.length > 0 && !event.shiftKey) {
+                    undoMarqueeBox();
                 } else if (event.shiftKey) {
                     redoStep();
                 } else {
@@ -986,12 +1106,50 @@ export function CardArtCanvas() {
                 redoStep();
                 return;
             }
+            // Copy, cut and paste shapes. Not while reviewing found text, nor
+            // over text picked out on the page, which copies as text does.
+            if (mod && ["c", "x", "v"].includes(key.toLowerCase()) && tool !== "text") {
+                if (key.toLowerCase() === "v") {
+                    if (copiedShapes().length === 0) return;
+                    event.preventDefault();
+                    paste(event.shiftKey);
+                    return;
+                }
+                if (window.getSelection()?.toString()) return;
+                const picked = shapes.filter((shape) => chosen.has(shape.id));
+                if (picked.length === 0) return;
+                event.preventDefault();
+                copyShapes(picked);
+                if (key.toLowerCase() === "x") {
+                    commit((list) => list.filter((shape) => !chosen.has(shape.id)));
+                    setVertex(null);
+                }
+                return;
+            }
             // Ctrl+Shift+] and [, as in Photoshop and Illustrator; by the key's
             // place, since Shift turns them into braces on some layouts.
             if (mod && event.shiftKey && (event.code === "BracketRight" || event.code === "BracketLeft")) {
                 if (tool !== "select") return;
                 event.preventDefault();
                 arrange(event.code === "BracketRight" ? "front" : "back");
+                return;
+            }
+            // Without Shift, a step at a time, as in Illustrator; then the
+            // layers list's other keys: duplicate, group and ungroup.
+            if (mod && (event.code === "BracketRight" || event.code === "BracketLeft") && tool !== "text") {
+                event.preventDefault();
+                stepSelection(event.code === "BracketRight" ? 1 : -1);
+                return;
+            }
+            if (mod && !event.shiftKey && key.toLowerCase() === "d" && tool !== "text") {
+                event.preventDefault();
+                duplicateSelection();
+                return;
+            }
+            if (mod && key.toLowerCase() === "g" && tool !== "text") {
+                event.preventDefault();
+                if (event.shiftKey) ungroupSelection();
+                else groupSelection();
                 return;
             }
             if (mod && key.toLowerCase() === "a" && (tool === "text" || tool === "select")) {
@@ -1001,7 +1159,7 @@ export function CardArtCanvas() {
                 else selectShapes(shapes.filter((shape) => !shape.hidden).map((shape) => shape.id));
                 return;
             }
-            if (tool === "smart" && (key === "Shift" || key === "Alt")) {
+            if ((tool === "smart" || tool === "marquee") && (key === "Shift" || key === "Alt")) {
                 // Held to add or cut out: the preview says which. Alt alone
                 // would otherwise move focus to the window's menu.
                 if (key === "Alt") event.preventDefault();
@@ -1030,6 +1188,9 @@ export function CardArtCanvas() {
                     // Drops the selection first, then stops.
                     if (smartStarted || smartRings.length > 0) clearSmart();
                     else setTool("select");
+                } else if (tool === "marquee") {
+                    if (marqueeBoxes.length > 0) clearMarquee();
+                    else setTool("select");
                 } else if (tool === "text") {
                     // Clears the selection first, then stops.
                     if (selectedWords.length > 0) selectWords([]);
@@ -1041,20 +1202,24 @@ export function CardArtCanvas() {
                 return;
             }
             if (key === "Enter") {
-                if (!onCanvas || !(drawing || tool === "text" || tool === "smart")) return;
+                if (!onCanvas || !(drawing || tool === "text" || tool === "smart" || tool === "marquee")) return;
                 event.preventDefault();
                 if (tool === "text") void traceText();
                 else if (tool === "smart") makeSmartArea();
+                else if (tool === "marquee") makeMarqueeArea();
                 else finishDraft(closes);
                 return;
             }
             if (key === "Backspace" || key === "Delete") {
-                if (!onCanvas) return;
+                if (!onCanvas && !inLayers) return;
                 event.preventDefault();
                 if (tool === "text") deleteWords();
                 // Delete cuts the selection out of the area under it; Backspace takes back a click.
                 else if (tool === "smart" && key === "Delete") void cutSmartSelection();
                 else if (tool === "smart") undoSmartClick();
+                // The same for the marquee: Delete cuts, Backspace takes back a box.
+                else if (tool === "marquee" && key === "Delete") void cutMarquee();
+                else if (tool === "marquee") undoMarqueeBox();
                 else if (draftPoints.length > 0) setDraft({ tool, points: draftPoints.slice(0, -1) });
                 else if (tool === "select") deleteSelection();
                 return;
@@ -1175,6 +1340,21 @@ export function CardArtCanvas() {
             return;
         }
 
+        if (tool === "marquee") {
+            // Boxes go through the shapes, wherever they start.
+            dragRef.current = {
+                kind: "region",
+                pointerId: event.pointerId,
+                startPoint: point,
+                startX: event.clientX,
+                startY: event.clientY,
+                click: clickKind(event),
+                moved: false,
+            };
+            capture(event);
+            return;
+        }
+
         if (tool === "smart") {
             // Clicks go through the shapes to the image under them.
             dragRef.current = {
@@ -1282,8 +1462,21 @@ export function CardArtCanvas() {
         const adding = event.shiftKey || event.ctrlKey || event.metaKey;
         if (shape) {
             if (adding) {
+                // A click adds the shape or takes it away; a drag from it
+                // boxes in more, rather than moving it.
                 setVertex(null);
-                selectShapes([shape.id], "toggle");
+                dragRef.current = {
+                    kind: "marquee",
+                    of: "shapes",
+                    pointerId: event.pointerId,
+                    startPoint: point,
+                    startX: event.clientX,
+                    startY: event.clientY,
+                    adding,
+                    toggles: shape.id,
+                    moved: false,
+                };
+                capture(event);
                 return;
             }
             // Grabbing one of the selected shapes moves them all.
@@ -1326,6 +1519,7 @@ export function CardArtCanvas() {
         if (hold) zoomWithPointer(hold, event);
         const point = toCard(event);
         if (!point) return;
+        pointerAt.current = point;
         if (drawing) setCursor(point);
         if (hold) return;
 
@@ -1349,8 +1543,14 @@ export function CardArtCanvas() {
             }
             drag.moved = true;
             setMarquee([drag.startPoint, point]);
+        } else if (drag.kind === "region") {
+            if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) {
+                return;
+            }
+            drag.moved = true;
+            setMarquee([drag.startPoint, point]);
         } else if (drag.kind === "smart") {
-            if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) >= DRAG_THRESHOLD) drag.moved = true;
+            if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) >= CLICK_SLOP) drag.moved = true;
         } else if (drag.kind === "place") {
             if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) {
                 return;
@@ -1413,8 +1613,21 @@ export function CardArtCanvas() {
         }
         if (drag.kind === "pan") {
             setIsPanning(false);
+        } else if (drag.kind === "region") {
+            setMarquee(null);
+            const point = toCard(event);
+            if (drag.moved && point) dragMarquee(drag.startPoint, point, drag.click);
+            // A plain click drops the region, as in Photoshop.
+            else if (drag.click === "new") clearMarquee();
         } else if (drag.kind === "smart") {
-            if (!drag.moved) clickSmart(drag.startPoint, drag.click);
+            if (drag.moved) {
+                // Dragged away: no click.
+            } else if (drag.click === "subtract" && !smartStarted) {
+                // Nothing selected to cut from: cuts the object out of the area under it.
+                void cutObjectAt(drag.startPoint);
+            } else {
+                clickSmart(drag.startPoint, drag.click);
+            }
         } else if (drag.kind === "place") {
             // The draft is the canvas's own until it is finished.
         } else if (drag.kind === "marquee") {
@@ -1429,7 +1642,9 @@ export function CardArtCanvas() {
                     selectWords([]);
                 }
             } else if (drag.moved && point) {
-                selectShapes(shapesInside(shapes.filter((shape) => !shape.hidden), drag.startPoint, point), mode);
+                selectShapes(shapesInBox(shapes.filter((shape) => !shape.hidden), drag.startPoint, point), mode);
+            } else if (drag.toggles) {
+                selectShapes([drag.toggles], "toggle");
             } else if (!drag.adding) {
                 select(null);
             }
@@ -1475,7 +1690,7 @@ export function CardArtCanvas() {
         ? "grabbing"
         : tool === "pan" || spaceHeld
           ? "grab"
-          : drawing || tool === "smart"
+          : drawing || tool === "smart" || tool === "marquee"
             ? "crosshair"
             : "default");
 
@@ -1499,6 +1714,7 @@ export function CardArtCanvas() {
                     onPointerUp={handlePointerUp}
                     onPointerCancel={handlePointerUp}
                     onPointerLeave={() => {
+                        pointerAt.current = null;
                         setCursor(null);
                         if (tool === "smart") hoverSmart(null);
                     }}
@@ -1574,18 +1790,23 @@ export function CardArtCanvas() {
                             />
                         ))}
 
-                        {selected && !selected.hidden && tool !== "pan" && tool !== "text" && tool !== "smart" && (
+                        {selected && !selected.hidden && tool !== "pan" && tool !== "text" && tool !== "smart" && tool !== "marquee" && (
                             <Handles shape={selected} scale={activeView.scale} activeVertex={activeVertex} />
                         )}
 
-                        {tool === "select" && marquee && <SelectionBox corners={marquee} />}
+                        {tool === "marquee" && (
+                            <g pointerEvents="none" data-testid="marquee-region">
+                                <MarchingAnts rings={marqueeRings} />
+                            </g>
+                        )}
+                        {(tool === "select" || tool === "marquee") && marquee && <SelectionBox corners={marquee} />}
 
                         {tool === "smart" && (
                             <SmartSelectionLayer
                                 rings={smartRings}
                                 pieces={smartPieces}
                                 seeds={smartSeeds}
-                                hover={shownSmartHover}
+                                hover={smartPreview}
                                 hoverKind={smartKind}
                                 scale={activeView.scale}
                             />
@@ -1655,6 +1876,14 @@ export function CardArtCanvas() {
                     >
                         <WandSparkles className="w-4 h-4" />
                     </ToolButton>
+                    <ToolButton
+                        name="Marquee"
+                        keys="M"
+                        isActive={tool === "marquee"}
+                        onPress={() => setTool(tool === "marquee" ? "select" : "marquee")}
+                    >
+                        <SquareDashed className="w-4 h-4" />
+                    </ToolButton>
                     <ToolButton name="Pan" keys="H" isActive={tool === "pan"} onPress={() => setTool("pan")}>
                         <Hand className="w-4 h-4" />
                     </ToolButton>
@@ -1664,6 +1893,14 @@ export function CardArtCanvas() {
                         onMakeArea={makeSmartArea}
                         cutFrom={smartTargets.map((area) => area.name)}
                         onCut={() => void cutSmartSelection()}
+                        onClose={() => setTool("select")}
+                    />
+                )}
+                {tool === "marquee" && (
+                    <MarqueeBar
+                        cutFrom={marqueeTargets.map((area) => area.name)}
+                        onMakeArea={makeMarqueeArea}
+                        onCut={() => void cutMarquee()}
                         onClose={() => setTool("select")}
                     />
                 )}
