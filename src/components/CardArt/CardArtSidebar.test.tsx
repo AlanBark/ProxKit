@@ -83,6 +83,20 @@ describe("CardArtSidebar", () => {
         expect(screen.queryByText("Line spacing")).toBeNull();
     });
 
+    it("shows a setting only for the style it belongs to: the gap between staves", () => {
+        const music = (style: number) => act(() => store().commit((list) => list.map((shape) => (
+            shape.kind === "area" ? { ...shape, fill: { type: "music", params: { style } } } : shape
+        ))));
+        music(0);
+        const { unmount } = renderSidebar();
+        expect(screen.getByText("Staff gap")).toBeTruthy();
+        unmount();
+        music(1);
+        renderSidebar();
+        expect(screen.queryByText("Staff gap")).toBeNull();
+        expect(screen.getByText("Wave")).toBeTruthy();
+    });
+
     it("brings the selected area to the front, and sends it to the back", () => {
         const other: AreaShape = { ...frame, id: "other", name: "Other" };
         act(() => store().commit((list) => [...list, other]));

@@ -16,7 +16,8 @@ import type { Point } from "./types";
  *
  * Shapes and proportions follow engraved music (SMuFL's Bravura): heads 1.18
  * spaces wide and tilted, stems 3.5 spaces, beams half a space thick and
- * three quarters apart, stems up below the middle line and down above it.
+ * three quarters apart. Every stem goes up, as one voice's do, so the music
+ * reads as a pattern rather than a jumble.
  */
 
 export const MUSIC_STAVES = 0;
@@ -24,18 +25,24 @@ export const MUSIC_SCATTERED = 1;
 
 /** The pen's line, in mm: solid parts are filled with lines this far apart, kept half of it inside their edge. */
 const INK = 0.4;
-/** From one staff's middle line to the next, in staff spaces at no wave: room for stems, ledger lines and hairpins. */
-const STAFF_PITCH = 10;
 /** A staff's wavelength, in staff heights. */
 const WAVELENGTH = 14;
-/** How steeply the staves rise and fall at the most wave, as a slope. */
-const MAX_SLOPE = 0.55;
+/** How steeply the staves rise and fall at 100% wave, as a slope; the wave goes to twice that. */
+const SLOPE_PER_WAVE = 0.55;
 /** How far each staff's wave is behind the one above, in radians, so the crests run across the card at a slant. */
 const WAVE_LAG = 0.3;
+/** The furthest a slur sags below the line between its ends, in staff spaces. */
+const SLUR_SAG = 1.6;
 /** Beats in a bar: common time. */
 const BEATS = 4;
 
 const pt = (x: number, y: number): Point => ({ x, y });
+
+/**
+ * How far apart solid parts' pen lines are, in staff spaces: the pen's width,
+ * or closer at small sizes, which call for a finer pen - so they stay solid.
+ */
+const penStep = (space: number) => Math.min(INK / space, 0.3);
 
 /**
  * A smooth curve through the points: a centripetal Catmull-Rom spline, which
@@ -292,17 +299,16 @@ function rest(d: number, x: number, ink: number): Point[][] {
 }
 
 /**
- * A flag on a stem ending at `end`, hanging down if the stem goes up: a sweep
- * out and back, solid between its outer edge and its inner one, which meet at
- * the tip - heavy where it leaves the stem, fine at its end. A sixteenth's
- * second sits a beam gap in, and shorter.
+ * A flag hanging from the top of a stem at `end`: a sweep out and back, solid
+ * between its outer edge and its inner one, which meet at the tip - heavy
+ * where it leaves the stem, fine at its end. A sixteenth's second sits a beam
+ * gap lower, and shorter.
  */
-function flag(end: Point, up: boolean, level: number, ink: number): Point[] {
-    const s = up ? 1 : -1;
-    const y0 = end.y + s * level * BEAM_GAP;
+function flag(end: Point, level: number, ink: number): Point[] {
+    const y0 = end.y + level * BEAM_GAP;
     const length = level > 0 ? 0.8 : 1;
     const at = (points: [number, number][]) =>
-        spline(points.map(([x, y]) => pt(end.x + x, y0 + s * y * length)), 6);
+        spline(points.map(([x, y]) => pt(end.x + x, y0 + y * length)), 6);
     return solidBetween(
         at([[0, 0], [0.1, 0.45], [0.48, 0.95], [0.88, 1.55], [0.98, 2.2], [0.78, 2.85]]),
         at([[0, 0.85], [0.28, 1.15], [0.6, 1.6], [0.78, 2.1], [0.8, 2.5], [0.78, 2.85]]),
@@ -326,15 +332,6 @@ interface Note {
 }
 
 const headY = (p: number) => p / 2;
-
-/** Stems go down from notes on or above the middle line, up from those below - for a chord or a group, whichever note is furthest out. */
-function stemsUp(notes: Note[]): boolean {
-    let furthest = 0;
-    for (const note of notes) {
-        for (const p of note.heads) if (Math.abs(p) > Math.abs(furthest)) furthest = p;
-    }
-    return furthest > 0;
-}
 
 /** Ledger lines for the heads above or below the staff. */
 function ledgers(note: Note): Point[][] {
@@ -366,44 +363,39 @@ function noteBody(note: Note, ink: number): Point[][] {
     return strokes;
 }
 
-/** A lone note's stem and flags. */
+/** A lone note's stem, up from its lowest head, and its flags. */
 function stemAndFlags(note: Note, ink: number): Point[][] {
     if (note.heads.length === 0 || note.d >= 16) return [];
-    const up = stemsUp([note]);
     const top = headY(Math.min(...note.heads));
     const bottom = headY(Math.max(...note.heads));
-    // Out to the middle line at least, from heads far off the staff.
-    const end = up ? Math.min(top - STEM, 0) : Math.max(bottom + STEM, 0);
-    const x = note.x + (up ? STEM_X : -STEM_X);
-    const strokes: Point[][] = [[pt(x, up ? bottom - 0.12 : top + 0.12), pt(x, end)]];
+    // Up to the middle line at least, from heads below the staff.
+    const end = Math.min(top - STEM, 0);
+    const x = note.x + STEM_X;
+    const strokes: Point[][] = [[pt(x, bottom - 0.12), pt(x, end)]];
     // An eighth's flag, and a sixteenth's two.
     const flags = note.d < 2 ? 2 : note.d < 4 ? 1 : 0;
-    for (let level = 0; level < flags; level++) strokes.push(flag(pt(x, end), up, level, ink));
+    for (let level = 0; level < flags; level++) strokes.push(flag(pt(x, end), level, ink));
     return strokes;
 }
 
-/** A beamed group's stems and beams, the beam sloping a little with the tune. */
+/** A beamed group's stems and the beam across their tops, sloping a little with the tune. */
 function beamed(notes: Note[], ink: number): Point[][] {
-    const up = stemsUp(notes);
-    const side = up ? 1 : -1;
-    const xs = notes.map((note) => note.x + (up ? STEM_X : -STEM_X));
-    const near = notes.map((note) => headY(up ? Math.min(...note.heads) : Math.max(...note.heads)));
-    const far = notes.map((note) => headY(up ? Math.max(...note.heads) : Math.min(...note.heads)));
+    const xs = notes.map((note) => note.x + STEM_X);
+    const top = notes.map((note) => headY(Math.min(...note.heads)));
+    const bottom = notes.map((note) => headY(Math.max(...note.heads)));
     const run = xs[xs.length - 1] - xs[0];
-    const slope = Math.max(-0.2, Math.min(0.2, (0.5 * (near[near.length - 1] - near[0])) / run));
+    const slope = Math.max(-0.2, Math.min(0.2, (0.5 * (top[top.length - 1] - top[0])) / run));
+    // No stem shorter than this, so the beam clears the highest head.
     const shortest = notes.some((note) => note.d === 1) ? STEM - 0.25 : STEM - 0.5;
-    let c = up ? Infinity : -Infinity;
-    for (let i = 0; i < notes.length; i++) {
-        const fit = near[i] - side * shortest - slope * (xs[i] - xs[0]);
-        c = up ? Math.min(c, fit) : Math.max(c, fit);
-    }
+    let c = Infinity;
+    for (let i = 0; i < notes.length; i++) c = Math.min(c, top[i] - shortest - slope * (xs[i] - xs[0]));
     const beamAt = (x: number) => c + slope * (x - xs[0]);
-    const strokes: Point[][] = notes.map((_, i) => [pt(xs[i], far[i] + side * -0.12), pt(xs[i], beamAt(xs[i]))]);
-    strokes.push(solidBand(pt(xs[0], beamAt(xs[0])), pt(xs[xs.length - 1], beamAt(xs[xs.length - 1])), BEAM, side, ink));
+    const strokes: Point[][] = notes.map((_, i) => [pt(xs[i], bottom[i] - 0.12), pt(xs[i], beamAt(xs[i]))]);
+    strokes.push(solidBand(pt(xs[0], beamAt(xs[0])), pt(xs[xs.length - 1], beamAt(xs[xs.length - 1])), BEAM, 1, ink));
 
     // Sixteenths' second beams: joining neighbours, or a stub towards the note before.
     const second = (x0: number, x1: number) => solidBand(
-        pt(x0, beamAt(x0) + side * BEAM_GAP), pt(x1, beamAt(x1) + side * BEAM_GAP), BEAM, side, ink,
+        pt(x0, beamAt(x0) + BEAM_GAP), pt(x1, beamAt(x1) + BEAM_GAP), BEAM, 1, ink,
     );
     for (let i = 0; i < notes.length; i++) {
         if (notes[i].d !== 1) continue;
@@ -415,11 +407,9 @@ function beamed(notes: Note[], ink: number): Point[][] {
     return strokes;
 }
 
-/** A slur over the heads of a group, on the side away from the stems; none if it would have to arch too high. */
+/** A slur under the heads of a group, away from the stems; none if it would have to sag too far. */
 function slur(notes: Note[], ink: number): Point[] | null {
-    const below = stemsUp(notes);
-    const side = below ? 1 : -1;
-    const clear = (note: Note) => headY(below ? Math.max(...note.heads) : Math.min(...note.heads)) + side * 0.85;
+    const clear = (note: Note) => headY(Math.max(...note.heads)) + 0.85;
     const first = notes[0];
     const last = notes[notes.length - 1];
     const a = pt(first.x + 0.1, clear(first));
@@ -428,10 +418,10 @@ function slur(notes: Note[], ink: number): Point[] | null {
     for (const note of notes.slice(1, -1)) {
         const t = (note.x - a.x) / (b.x - a.x);
         const line = a.y + (b.y - a.y) * t;
-        bow = Math.max(bow, (side * (clear(note) - line)) / (4 * t * (1 - t)) + 0.2);
+        bow = Math.max(bow, (clear(note) - line) / (4 * t * (1 - t)) + 0.2);
     }
-    if (bow > 2.2) return null;
-    return crescent(a, b, side * bow, 0.22, ink);
+    if (bow > SLUR_SAG) return null;
+    return crescent(a, b, bow, 0.22, ink);
 }
 
 /** Stems, flags, beams and slurs for the notes, by group. */
@@ -496,15 +486,43 @@ const FIGURES: Figure[] = [
 /** How far along the staff a note takes, by how long it lasts: longer notes more room, though not in proportion. */
 const advance = (d: number, dotted: boolean) => 1.0 + 1.25 * Math.sqrt(d) + (dotted ? 0.6 : 0);
 
-/** A tune that wanders by steps and leaps, drawn back towards the middle of the staff. */
-function melody(rand: () => number) {
-    let p = Math.round((rand() - 0.5) * 6);
+/** A tune that wanders by steps and leaps between `top` and `bottom`, drawn back towards the middle of them. */
+function melody(rand: () => number, top: number, bottom: number) {
+    const middle = (top + bottom) / 2;
+    let p = Math.round(middle + ((rand() - 0.5) * (bottom - top)) / 2);
     return (leap: boolean): number => {
         const reach = leap ? 4 : 2;
-        const step = Math.round(-0.3 * p + (rand() * 2 - 1) * reach);
-        p = Math.max(-7, Math.min(7, p + (step === 0 && !leap ? (rand() < 0.5 ? 1 : -1) : step)));
+        const step = Math.round(-0.3 * (p - middle) + (rand() * 2 - 1) * reach);
+        p = Math.max(top, Math.min(bottom, p + (step === 0 && !leap ? (rand() < 0.5 ? 1 : -1) : step)));
         return p;
     };
+}
+
+/** How high and low a staff's tune may go, in half spaces below the middle line, and whether slurs and hairpins may hang under it. */
+interface Reach {
+    top: number;
+    bottom: number;
+    under: boolean;
+}
+
+/**
+ * The music that fits a gap of `gap` staff spaces between staves. Stems rise
+ * into the gap above a staff; slurs and hairpins hang into the one below,
+ * where the next staff's stems rise. As the gap closes, what hangs under the
+ * staff goes first, with the ledger notes below it, and then the tune keeps
+ * lower so its stems stop short of the staff above. Closer still, and they
+ * are allowed to meet.
+ */
+function reachFor(gap: number): Reach {
+    const under = gap >= 5.5;
+    const bottom = under ? 7 : 5;
+    // Below the bottom line: slurs and hairpins about 3.25 spaces, or the lowest heads' undersides.
+    const below = under ? 3.25 : bottom / 2 + 0.45 - 2;
+    // Above the top line, a stem from a head p half spaces down rises 1.5 - p / 2.
+    const above = gap - below - 0.25;
+    // A tune needs a few notes to move between, so never less than two spaces.
+    const top = Math.max(-7, Math.min(bottom - 4, Math.ceil(3 - 2 * above)));
+    return { top, bottom, under };
 }
 
 function pick<T>(rand: () => number, items: T[], weight: (item: T) => number): T {
@@ -519,14 +537,24 @@ function pick<T>(rand: () => number, items: T[], weight: (item: T) => number): T
 
 /**
  * A staff's music from `start` to `end` along it, in staff spaces: the staff
- * itself is drawn separately. A clef and common time, then bars of 4/4.
+ * itself is drawn separately. A clef and common time, then bars of 4/4 within
+ * `reach`. The rhythm comes from `rand` and the tune from `tune`, so the
+ * rhythm stays put as the reach changes.
  */
-function staffMusic(rand: () => number, start: number, end: number, busy: number, ink: number): Point[][] {
+function staffMusic(
+    rand: () => number,
+    tune: () => number,
+    reach: Reach,
+    start: number,
+    end: number,
+    busy: number,
+    ink: number,
+): Point[][] {
     const strokes: Point[][] = [];
     const clef = start + 1.6;
     strokes.push(...trebleClef(clef, ink), ...commonTime(clef + 2.9, ink));
     let x = clef + 4.6;
-    const next = melody(rand);
+    const next = melody(tune, reach.top, reach.bottom);
     const notes: Note[] = [];
     const slurred = new Set<number>();
     let group = 0;
@@ -540,14 +568,14 @@ function staffMusic(rand: () => number, start: number, end: number, busy: number
                 (f) => f.weight(busy),
             );
             const id = figure.beamed ? group++ : -1;
-            if (figure.beamed && rand() < 0.3) slurred.add(id);
+            if (figure.beamed && rand() < 0.3 && reach.under) slurred.add(id);
             figure.notes.forEach((spec, i) => {
                 let heads: number[] = [];
                 if (!spec.rest) {
                     const p = next(i === 0);
                     if (spec.chord) {
                         // A third, or a triad, stacked up from a note low enough to fit.
-                        const bottom = Math.max(-1, Math.min(5, p));
+                        const bottom = Math.max(reach.top + 4, Math.min(reach.bottom, p));
                         heads = rand() < 0.5 ? [bottom - 2, bottom] : [bottom - 4, bottom - 2, bottom];
                     } else {
                         heads = [p];
@@ -567,7 +595,7 @@ function staffMusic(rand: () => number, start: number, end: number, busy: number
         notes.push(...bar);
 
         // Now and then a hairpin under the bar, growing or dying away.
-        if (rand() < 0.15 && bar.length > 1) {
+        if (rand() < 0.15 && reach.under && bar.length > 1) {
             const from = bar[0].x - 0.4;
             const to = Math.min(bar[bar.length - 1].x + 0.6, from + 9);
             const [open, shut] = rand() < 0.5 ? [to, from] : [from, to];
@@ -598,22 +626,37 @@ function densify(path: Point[], step: number): Point[] {
 }
 
 /**
- * Staves across the card, `size` mm high, flowing along `angleDegrees` in
- * waves - `wave` percent of the most - and their music, busier the higher
- * `density` is. `seed` writes the tune.
+ * Staves across the card, `size` mm high and `gap` percent of that apart,
+ * flowing along `angleDegrees` in waves - `wave` percent, 100 being a slope
+ * of SLOPE_PER_WAVE - and their music, busier the higher `density` is. `seed`
+ * writes the music.
  */
-function stavesSheet(size: number, wave: number, density: number, angleDegrees: number, seed: number): Point[][] {
-    return sheet(`music:staves:${size}:${wave}:${density}:${angleDegrees}:${seed}`, () => {
+function stavesSheet(
+    size: number,
+    gap: number,
+    wave: number,
+    density: number,
+    angleDegrees: number,
+    seed: number,
+): Point[][] {
+    return sheet(`music:staves:${size}:${gap}:${wave}:${density}:${angleDegrees}:${seed}`, () => {
         const f = frame(angleDegrees);
         const b = cardBounds(f);
         const space = size / 4;
-        const ink = INK / space;
+        const ink = penStep(space);
         const k = (2 * Math.PI) / (WAVELENGTH * size);
-        const amp = ((Math.max(0, Math.min(100, wave)) / 100) * MAX_SLOPE) / k;
-        // A little more room between staves the more they wave, as the gap narrows where they slope.
-        const pitch = (STAFF_PITCH + (2.5 * amp * k) / MAX_SLOPE) * space;
-        const rand = random(seed);
-        const phase = rand() * 2 * Math.PI;
+        const steepest = (Math.max(0, Math.min(200, wave)) / 100) * SLOPE_PER_WAVE;
+        const amp = steepest / k;
+        const lagStep = amp > 0 ? Math.min(WAVE_LAG, space / amp) : 0;
+        const gapSpaces = (Math.max(0, gap) / 100) * 4;
+        // Staves are stacked straight across their flow, so where they slope
+        // they come closer, square to their lines, by the slope's cosine; and
+        // the lag between their waves brings them closer at the crests. Far
+        // enough apart that the gap is kept at both.
+        const across = (4 + gapSpaces) * space;
+        const pitch = Math.max(across * Math.hypot(1, steepest), across + amp * lagStep);
+        const reach = reachFor(gapSpaces);
+        const phase = random(seed)() * 2 * Math.PI;
         const busy = Math.max(0, Math.min(100, density)) / 100;
 
         const x0 = b.minX - 2 * space;
@@ -629,7 +672,7 @@ function stavesSheet(size: number, wave: number, density: number, angleDegrees: 
         const paths: Point[][] = [];
         for (let row = first; row <= last; row++) {
             const y0 = middle + row * pitch;
-            const lag = phase + row * WAVE_LAG;
+            const lag = phase + row * lagStep;
             const yAt = (x: number) => y0 + amp * Math.sin(k * x + lag);
             const slopeAt = (x: number) => amp * k * Math.cos(k * x + lag);
 
@@ -671,7 +714,11 @@ function stavesSheet(size: number, wave: number, density: number, angleDegrees: 
             paths.push(...lines);
             if (start < 0) continue;
 
-            for (const stroke of staffMusic(rand, start / space, along[steps] / space, busy, ink)) {
+            // Each staff its own rhythm and tune, by its place from the middle
+            // one, so changing the gap or the wave moves the music but keeps it.
+            const own = (seed * 1009 + (row + 500)) * 2;
+            const music = staffMusic(random(own), random(own + 1), reach, start / space, along[steps] / space, busy, ink);
+            for (const stroke of music) {
                 const bent = densify(stroke, 0.3).map((p) => place(p.x * space, p.y * space));
                 paths.push(simplify(bent, 0.003));
             }
@@ -722,11 +769,11 @@ function notesMotif(heads: number[][], d: number, beamed: boolean, ink: number):
 function scatteredSheet(size: number, wave: number, density: number, angleDegrees: number, seed: number): Point[][] {
     return sheet(`music:scattered:${size}:${wave}:${density}:${angleDegrees}:${seed}`, () => {
         const space = size / 4;
-        const ink = INK / space;
+        const ink = penStep(space);
         const rand = random(seed);
         const busy = Math.max(0, Math.min(100, density)) / 100;
         const gap = (0.6 + 4 * (1 - busy)) * space;
-        const sway = (Math.max(0, Math.min(100, wave)) / 100) * 40;
+        const sway = (Math.max(0, Math.min(200, wave)) / 100) * 40;
 
         interface Placed { c: Point; r: number }
         const make = () => {
@@ -809,13 +856,15 @@ function scatteredSheet(size: number, wave: number, density: number, angleDegree
 }
 
 /**
- * Music across the region the rings enclose: flowing staves of notes, or
- * notes scattered loose, `size` mm a staff high.
+ * Music across the region the rings enclose: flowing staves of notes, `gap`
+ * percent of their height apart, or notes scattered loose - `size` mm a staff
+ * high.
  */
 export function music(
     rings: Point[][],
     style: number,
     size: number,
+    gap: number,
     wave: number,
     density: number,
     angleDegrees: number,
@@ -824,6 +873,6 @@ export function music(
     if (!(size > 0)) return [];
     const paths = style === MUSIC_SCATTERED
         ? scatteredSheet(size, wave, density, angleDegrees, seed)
-        : stavesSheet(size, wave, density, angleDegrees, seed);
+        : stavesSheet(size, gap, wave, density, angleDegrees, seed);
     return clipToRegion(paths, regionOf(rings));
 }

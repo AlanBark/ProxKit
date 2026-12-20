@@ -104,7 +104,7 @@ describe("pattern registry", () => {
         expect(defaultFill("swirls").params).toMatchObject({ rotation: 0, spacing: 1 });
         expect(defaultFill("pcb").params.spacing).toBe(1);
         // Music runs along the card, in staves 6 mm high.
-        expect(defaultFill("music").params).toEqual({ style: 0, staff: 6, wave: 40, density: 60, rotation: 0, seed: 1 });
+        expect(defaultFill("music").params).toEqual({ style: 0, staff: 6, gap: 150, wave: 40, density: 60, rotation: 0, seed: 1 });
     });
 
     it("keeps settings when switching pattern, so shared ones carry over", () => {

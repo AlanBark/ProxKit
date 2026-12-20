@@ -83,7 +83,7 @@ function PenControls({ area, update, previewChange }: { area: AreaShape } & Chan
                 ))}
             </Select>
 
-            {pattern?.params.map((param) => (param.options ? (
+            {pattern?.params.filter((param) => !param.onlyWhen || params[param.onlyWhen.key] === param.onlyWhen.value).map((param) => (param.options ? (
                 <Select
                     key={param.key}
                     label={param.label}

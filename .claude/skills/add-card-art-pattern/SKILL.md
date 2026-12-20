@@ -19,7 +19,7 @@ Add an entry to `PATTERNS` (the UI builds its controls from `params`: a param wi
 },
 ```
 
-**Setting keys are shared across patterns**: switching pattern keeps every value, clamped into the new range by `paramsWithDefaults`. Reuse a key only if it means the same thing; spread to relabel (`{ ...DENSITY, label: "Busyness" }`). Existing ones:
+**Setting keys are shared across patterns**: switching pattern keeps every value, clamped into the new range by `paramsWithDefaults`. Reuse a key only if it means the same thing; spread to relabel (`{ ...DENSITY, label: "Busyness" }`). A setting that only matters for one choice of another gets `onlyWhen: { key, value }`, and the panel hides it otherwise (as STAFF_GAP does for Staves). Once a pattern is committed, saved projects hold its values: widen a range rather than change what a value means. Existing ones:
 
 | const | key | range, default | used by |
 |---|---|---|---|
@@ -33,7 +33,7 @@ Add an entry to `PATTERNS` (the UI builds its controls from `params`: a param wi
 | TILE_SHAPE / TILE_SIZE | sides (options) / size | 1–20, 3 | polygon |
 | GEAR_SIZE, GEAR_TEETH_PARAM, TOOTH_ANGLE | gearSize, teeth, toothAngle | | gears |
 | SWIRL_SIZE | swirl | 3–40, 12 | swirls |
-| MUSIC_STYLE / STAFF_SIZE / WAVE | style (options) / staff 4–20 / wave 0–100 % | | music |
+| MUSIC_STYLE / STAFF_SIZE / STAFF_GAP / WAVE | style (options) / staff 2–15 / gap 25–300 % / wave 0–200 % | | music |
 
 ## 2. Write the generator (new file, e.g. `src/utils/cardArt/thing.ts`)
 
@@ -74,7 +74,7 @@ There are other helpers to reuse, but they aren't exported yet; export them when
 - Pen line ≈ **0.4 mm**. A solid area is pen lines ≤ 0.4 mm apart, inset half a pen from its edge, so the ink keeps to the shape.
 - Spirals and rings filling an oval must step by the pen across its **longer** semi-axis, or gaps open at the ends.
 - Shapes drawn as two outline strokes look double at large sizes. Fill between them with `solidBetween`.
-- Check the **minimum size** at pen width. If the lines merge, raise the param's `min`.
+- Check the **minimum size** at pen width. If the lines merge, raise the param's `min`, or, if small sizes are wanted for finer pens, step solid fills closer at small sizes (music's `penStep`) so they stay solid with any pen. `render.sh`'s last argument sets the pen width.
 - Keep a full-card sheet well under 100 ms. Tests allow 2 s.
 
 ## 3. Tests

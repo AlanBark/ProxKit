@@ -23,6 +23,8 @@ export interface PatternParam {
     defaultValue: number;
     /** A choice between these values, by name, rather than a range to slide along. */
     options?: { value: number; label: string }[];
+    /** Shown only while another setting has this value - one that means nothing otherwise. */
+    onlyWhen?: { key: string; value: number };
 }
 
 export interface PatternDefinition {
@@ -174,20 +176,33 @@ const STAFF_SIZE: PatternParam = {
     key: "staff",
     label: "Size",
     unit: "mm",
-    // Smaller, and a pen's lines run the staff together.
-    min: 4,
-    max: 20,
+    // Below about 4 mm a 0.4 mm pen runs the lines together; a finer one goes smaller.
+    min: 2,
+    max: 15,
     step: 0.5,
     defaultValue: 6,
 };
 
-/** How much the staves rise and fall, or the scattered notes sway. */
+/** The clear space between one staff and the next, as a share of a staff's height. */
+const STAFF_GAP: PatternParam = {
+    key: "gap",
+    label: "Staff gap",
+    unit: "%",
+    // Closer than a quarter of a staff, and the staves all but touch.
+    min: 25,
+    max: 300,
+    step: 5,
+    defaultValue: 150,
+    onlyWhen: { key: "style", value: MUSIC_STAVES },
+};
+
+/** How much the staves rise and fall, or the scattered notes sway: 100% is a gentle slope, 200% a steep one. */
 const WAVE: PatternParam = {
     key: "wave",
     label: "Wave",
     unit: "%",
     min: 0,
-    max: 100,
+    max: 200,
     step: 5,
     defaultValue: 40,
 };
@@ -372,8 +387,8 @@ export const PATTERNS: readonly PatternDefinition[] = [
         id: "music",
         label: "Music",
         description: "Flowing staves of notes, or notes scattered loose",
-        params: [MUSIC_STYLE, STAFF_SIZE, WAVE, { ...DENSITY, label: "Busyness" }, FLOW, VARIATION],
-        generate: (rings, p) => music(rings, p.style, p.staff, p.wave, p.density, p.rotation, p.seed),
+        params: [MUSIC_STYLE, STAFF_SIZE, STAFF_GAP, WAVE, { ...DENSITY, label: "Busyness" }, FLOW, VARIATION],
+        generate: (rings, p) => music(rings, p.style, p.staff, p.gap, p.wave, p.density, p.rotation, p.seed),
     },
 ];
 
